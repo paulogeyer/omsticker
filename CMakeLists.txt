@@ -9,6 +9,10 @@ set(CMAKE_AUTORCC ON)
 option(OMSTICKER_STATIC "Link runtime libraries statically where supported" OFF)
 option(OMSTICKER_BUILD_TESTS "Build automated tests" ON)
 
+if(WIN32 AND OMSTICKER_STATIC)
+    set(CMAKE_FIND_LIBRARY_SUFFIXES ".a" ".lib")
+endif()
+
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
 if(WIN32)
