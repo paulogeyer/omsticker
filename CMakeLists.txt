@@ -25,6 +25,22 @@ if(WIN32)
         if(TARGET Freetype::Freetype)
             target_link_libraries(Freetype::Freetype INTERFACE bz2)
         endif()
+        find_library(OMSTICKER_HARFBUZZ_STATIC NAMES libharfbuzz.a)
+        if(OMSTICKER_HARFBUZZ_STATIC AND TARGET harfbuzz::harfbuzz)
+            set_target_properties(harfbuzz::harfbuzz PROPERTIES
+                IMPORTED_LOCATION "${OMSTICKER_HARFBUZZ_STATIC}"
+                IMPORTED_LOCATION_RELEASE "${OMSTICKER_HARFBUZZ_STATIC}"
+                IMPORTED_LOCATION_NOCONFIG "${OMSTICKER_HARFBUZZ_STATIC}"
+                IMPORTED_IMPLIB "${OMSTICKER_HARFBUZZ_STATIC}"
+                IMPORTED_IMPLIB_RELEASE "${OMSTICKER_HARFBUZZ_STATIC}"
+                IMPORTED_IMPLIB_NOCONFIG "${OMSTICKER_HARFBUZZ_STATIC}"
+            )
+            find_library(OMSTICKER_GRAPHITE2_STATIC NAMES libgraphite2.a)
+            if(OMSTICKER_GRAPHITE2_STATIC)
+                target_link_libraries(harfbuzz::harfbuzz INTERFACE "${OMSTICKER_GRAPHITE2_STATIC}")
+            endif()
+            target_link_libraries(harfbuzz::harfbuzz INTERFACE usp10 gdi32 rpcrt4)
+        endif()
     endif()
 else()
     find_package(Qt6 REQUIRED COMPONENTS Core DBus Widgets Network Svg)
