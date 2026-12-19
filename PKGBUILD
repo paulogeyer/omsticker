@@ -14,7 +14,7 @@ optdepends=(
 )
 makedepends=('qt6-base' 'pkgconf')
 source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
-sha256sums=('364f473db0e49c4e0a3260880101c179ea41f34d4894dc84ba70bbd0dd32792b')
+sha256sums=('00b7185f33bd75ffd5c1c922d88b435f18c76f4af7662298b448de63e84789ad')
 
 build() {
     cd "$srcdir/$pkgname-$pkgver"
