@@ -1,3 +1,3 @@
 #pragma once
 
-inline constexpr auto kVersion = "0.9.2";
+inline constexpr auto kVersion = "0.9.3";

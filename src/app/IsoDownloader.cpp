@@ -4,30 +4,75 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QMetaObject>
 #include <QNetworkReply>
 #include <QNetworkRequest>
+#include <QPointer>
 #include <QRegularExpression>
 #include <QUrl>
+
+#include <thread>
 
 namespace {
 constexpr auto kFallbackIso = "https://iso.omarchy.org/omarchy-4.0.6.iso";
 constexpr int kIsoMagicOffset = 32769;
 
-QString versionFromFileName(const QString &fileName)
+QNetworkRequest requestFor(const QUrl &url)
 {
-    const QRegularExpression re(QStringLiteral(R"(omarchy-([0-9][0-9.]*)\.iso)"));
+    QNetworkRequest request(url);
+    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+    request.setHeader(QNetworkRequest::UserAgentHeader,
+                      QStringLiteral("OmSticker/%1").arg(QString::fromUtf8(kVersion)));
+    return request;
+}
+
+bool existingFileMatches(const QString &path, const QString &expectedHash,
+                         const std::shared_ptr<std::atomic<bool>> &cancelFlag)
+{
+    QFile file(path);
+    if (!file.open(QIODevice::ReadOnly))
+        return false;
+    if (file.size() < 64 * 1024)
+        return false;
+    if (!file.seek(kIsoMagicOffset) || file.read(5) != QByteArrayLiteral("CD001"))
+        return false;
+    if (!file.seek(0))
+        return false;
+
+    QCryptographicHash hasher(QCryptographicHash::Sha256);
+    QByteArray buf(4 * 1024 * 1024, Qt::Uninitialized);
+    while (!file.atEnd()) {
+        if (cancelFlag && cancelFlag->load())
+            return false;
+        const qint64 n = file.read(buf.data(), buf.size());
+        if (n < 0)
+            return false;
+        if (n == 0)
+            break;
+        hasher.addData(QByteArrayView(buf.constData(), n));
+    }
+    if (cancelFlag && cancelFlag->load())
+        return false;
+    return QString::fromLatin1(hasher.result().toHex()) == expectedHash;
+}
+
+}
+
+QString IsoDownloader::versionFromFileName(const QString &fileName)
+{
+    static const QRegularExpression re(QStringLiteral(R"(omarchy-([0-9][0-9.]*)\.iso)"));
     const auto match = re.match(fileName);
     return match.hasMatch() ? match.captured(1) : fileName;
 }
 
-bool trustedIsoUrl(const QString &url)
+bool IsoDownloader::trustedIsoUrl(const QString &url)
 {
     static const QRegularExpression re(
         QStringLiteral(R"(^https://iso\.omarchy\.org/omarchy-[0-9][0-9.]*\.iso$)"));
     return re.match(url).hasMatch();
 }
 
-bool newerVersion(const QString &a, const QString &b)
+bool IsoDownloader::newerVersion(const QString &a, const QString &b)
 {
     const QStringList pa = a.split(QLatin1Char('.'));
     const QStringList pb = b.split(QLatin1Char('.'));
@@ -41,9 +86,10 @@ bool newerVersion(const QString &a, const QString &b)
     return false;
 }
 
-QString newestIsoUrl(const QString &html)
+QString IsoDownloader::newestIsoUrl(const QString &html)
 {
-    const QRegularExpression re(QStringLiteral(R"(https://iso\.omarchy\.org/omarchy-[0-9][0-9.]*\.iso)"));
+    static const QRegularExpression re(
+        QStringLiteral(R"(https://iso\.omarchy\.org/omarchy-[0-9][0-9.]*\.iso)"));
     QString best;
     QString bestVersion;
     auto it = re.globalMatch(html);
@@ -60,13 +106,10 @@ QString newestIsoUrl(const QString &html)
     return best;
 }
 
-QString parseSha256(const QByteArray &body)
+QString IsoDownloader::parseSha256(const QByteArray &body)
 {
-    const QString hex = QString::fromUtf8(body)
-                            .trimmed()
-                            .section(QRegularExpression(QStringLiteral("\\s+")), 0, 0)
-                            .trimmed()
-                            .toLower();
+    static const QRegularExpression ws(QStringLiteral("\\s+"));
+    const QString hex = QString::fromUtf8(body).trimmed().section(ws, 0, 0).trimmed().toLower();
     if (hex.size() != 64)
         return {};
     for (const QChar c : hex) {
@@ -76,23 +119,32 @@ QString parseSha256(const QByteArray &body)
     return hex;
 }
 
-QNetworkRequest requestFor(const QUrl &url)
-{
-    QNetworkRequest request(url);
-    request.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
-    request.setHeader(QNetworkRequest::UserAgentHeader,
-                      QStringLiteral("OmSticker/%1").arg(QString::fromUtf8(kVersion)));
-    return request;
-}
-}
-
 IsoDownloader::IsoDownloader(QObject *parent)
     : QObject(parent)
 {
 }
 
+IsoDownloader::~IsoDownloader()
+{
+    m_active = false;
+    if (m_verifyCancel)
+        m_verifyCancel->store(true);
+    if (m_reply) {
+        m_reply->disconnect(this);
+        m_reply->abort();
+        m_reply->deleteLater();
+        m_reply = nullptr;
+    }
+    m_file.reset();
+    m_hash.reset();
+}
+
 void IsoDownloader::fail(const QString &message)
 {
+    if (m_verifyCancel) {
+        m_verifyCancel->store(true);
+        m_verifyCancel.reset();
+    }
     if (m_reply) {
         m_reply->deleteLater();
         m_reply = nullptr;
@@ -115,6 +167,7 @@ void IsoDownloader::start(const QString &directory)
     m_rejectReason.clear();
     m_checkedMagic = false;
     m_magic.clear();
+    m_verifyCancel.reset();
 
     m_reply = m_nam.get(requestFor(QUrl(QStringLiteral("https://omarchy.org/"))));
     connect(m_reply, &QNetworkReply::finished, this, [this, directory] {
@@ -128,18 +181,20 @@ void IsoDownloader::start(const QString &directory)
                 fail(QStringLiteral("Download cancelled"));
             return;
         }
-        QString url = QString::fromUtf8(kFallbackIso);
-        m_fallback = true;
-        if (discover->error() == QNetworkReply::NoError) {
-            const QString found = newestIsoUrl(QString::fromUtf8(discover->readAll()));
-            if (!found.isEmpty()) {
-                url = found;
-                m_fallback = false;
-            }
+        if (discover->error() != QNetworkReply::NoError) {
+            const QString err = discover->errorString();
+            discover->deleteLater();
+            fail(QStringLiteral("Could not check for latest ISO: %1").arg(err));
+            return;
         }
+        QString url = newestIsoUrl(QString::fromUtf8(discover->readAll()));
         discover->deleteLater();
         if (!m_active)
             return;
+        if (url.isEmpty()) {
+            url = QString::fromUtf8(kFallbackIso);
+            m_fallback = true;
+        }
         m_fileName = QFileInfo(QUrl(url).path()).fileName();
         if (m_fileName.isEmpty())
             m_fileName = QStringLiteral("omarchy.iso");
@@ -164,9 +219,13 @@ void IsoDownloader::fetchChecksum(const QUrl &isoUrl, const QString &directory)
                 fail(QStringLiteral("Download cancelled"));
             return;
         }
-        QString hash;
-        if (reply->error() == QNetworkReply::NoError)
-            hash = parseSha256(reply->readAll());
+        if (reply->error() != QNetworkReply::NoError) {
+            const QString err = reply->errorString();
+            reply->deleteLater();
+            fail(QStringLiteral("Could not fetch ISO checksum: %1").arg(err));
+            return;
+        }
+        const QString hash = parseSha256(reply->readAll());
         reply->deleteLater();
         if (!m_active)
             return;
@@ -175,14 +234,56 @@ void IsoDownloader::fetchChecksum(const QUrl &isoUrl, const QString &directory)
             return;
         }
         m_expectedHash = hash;
-        beginDownload(isoUrl, QDir(directory).filePath(m_fileName));
+        verifyExistingOrDownload(isoUrl, QDir(directory).filePath(m_fileName));
     });
+}
+
+void IsoDownloader::verifyExistingOrDownload(const QUrl &isoUrl, const QString &destination)
+{
+    const QFileInfo existing(destination);
+    if (!existing.exists() || !existing.isFile() || existing.size() < 64 * 1024) {
+        beginDownload(isoUrl, destination);
+        return;
+    }
+
+    emit statusChanged(QStringLiteral("Verifying existing Omarchy %1...").arg(m_version));
+    auto cancelFlag = std::make_shared<std::atomic<bool>>(false);
+    m_verifyCancel = cancelFlag;
+    const QString expectedHash = m_expectedHash;
+    QPointer<IsoDownloader> self(this);
+
+    std::thread([self, isoUrl, destination, expectedHash, cancelFlag] {
+        const bool ok = existingFileMatches(destination, expectedHash, cancelFlag);
+        if (!self)
+            return;
+        QMetaObject::invokeMethod(
+            self.data(),
+            [self, isoUrl, destination, cancelFlag, ok] {
+                if (!self || !self->m_active || cancelFlag->load())
+                    return;
+                self->m_verifyCancel.reset();
+                if (ok) {
+                    self->m_active = false;
+                    emit self->finished(true, destination);
+                } else {
+                    self->beginDownload(isoUrl, destination);
+                }
+            },
+            Qt::QueuedConnection);
+    }).detach();
 }
 
 void IsoDownloader::cancel()
 {
     if (!m_active)
         return;
+    if (m_verifyCancel) {
+        m_verifyCancel->store(true);
+        m_verifyCancel.reset();
+        m_active = false;
+        emit finished(false, QStringLiteral("Download cancelled"));
+        return;
+    }
     if (m_reply) {
         m_reply->abort();
         return;
@@ -225,7 +326,11 @@ void IsoDownloader::beginDownload(const QUrl &url, const QString &destination)
             m_magic.clear();
         }
         m_hash->addData(chunk);
-        m_file->write(chunk);
+        if (m_file->write(chunk) != chunk.size()) {
+            m_rejectReason = QStringLiteral("Could not save ISO: %1").arg(m_file->errorString());
+            m_reply->abort();
+            return;
+        }
     });
     connect(m_reply, &QNetworkReply::finished, this, [this, destination] {
         QNetworkReply *reply = m_reply;
@@ -257,7 +362,15 @@ void IsoDownloader::beginDownload(const QUrl &url, const QString &destination)
             if (!m_checkedMagic)
                 m_magic += tail;
             m_hash->addData(tail);
-            m_file->write(tail);
+            if (m_file->write(tail) != tail.size()) {
+                const QString error = m_file->errorString();
+                reply->deleteLater();
+                m_file.reset();
+                m_hash.reset();
+                m_active = false;
+                emit finished(false, QStringLiteral("Could not save ISO: %1").arg(error));
+                return;
+            }
         }
         reply->deleteLater();
         if (!m_checkedMagic && m_magic.size() >= kIsoMagicOffset + 5
@@ -284,7 +397,6 @@ void IsoDownloader::beginDownload(const QUrl &url, const QString &destination)
         m_hash.reset();
         m_active = false;
         if (!committed) {
-            QFile::remove(destination);
             emit finished(false, QStringLiteral("Could not save ISO: %1").arg(error));
         } else {
             emit finished(true, destination);

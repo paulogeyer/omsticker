@@ -1,0 +1,294 @@
+name: CI & Release
+
+on:
+  push:
+    branches: [master, main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  linux-test:
+    name: Linux Tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            qt6-base-dev \
+            qt6-svg-dev \
+            libfdisk-dev \
+            pkg-config \
+            fdisk \
+            exfatprogs \
+            dosfstools
+
+      - name: Build app, helper, and tests
+        run: |
+          qmake6 omsticker.pro
+          make -j$(nproc)
+          cd tests
+          qmake6 tests.pro
+          make -j$(nproc)
+
+      - name: Run tests
+        run: ./build/omsticker-tests
+
+  windows-static:
+    name: Windows x86_64 Static
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup MSYS2 UCRT64 with static Qt6
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-make
+            mingw-w64-ucrt-x86_64-qt6-static
+            zip
+
+      - name: Build static Windows binaries
+        run: |
+          /ucrt64/qt6-static/bin/qmake6.exe omsticker.pro CONFIG+=release CONFIG+=static
+          mingw32-make -j$(nproc)
+          strip build/omsticker.exe build/omsticker-helper.exe
+
+      - name: Verify static linkage (no MinGW/Qt DLLs)
+        run: |
+          for bin in build/omsticker.exe build/omsticker-helper.exe; do
+            echo "=== $bin ==="
+            objdump -p "$bin" | grep "DLL Name:"
+            if objdump -p "$bin" | grep -iE "DLL Name:.*(Qt6|libstdc\+\+|libgcc|libwinpthread|libpcre|libz|libpng|libharfbuzz|libicu)"; then
+              echo "ERROR: Unexpected non-system DLL dependency in $bin"
+              exit 1
+            fi
+          done
+
+      - name: Build and run Windows unit tests
+        run: |
+          cd tests
+          /ucrt64/qt6-static/bin/qmake6.exe tests.pro CONFIG+=release CONFIG+=static
+          mingw32-make -j$(nproc)
+          ../build/omsticker-tests.exe
+
+      - name: Package Windows static release
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          if [[ "${GITHUB_REF_TYPE}" != "tag" ]]; then
+            VERSION="$(grep -oE '[0-9]+\.[0-9]+\.[0-9]+' src/shared/Version.h)"
+          fi
+          STAGE="omsticker-${VERSION}-windows-x86_64"
+          mkdir -p "dist/${STAGE}"
+          cp build/omsticker.exe build/omsticker-helper.exe README.md LICENSE "dist/${STAGE}/"
+          (cd dist && zip -r "${STAGE}.zip" "${STAGE}")
+          (cd dist && sha256sum "${STAGE}.zip" > "${STAGE}.zip.sha256")
+          ls -lh dist/
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: omsticker-windows-x86_64-static
+          path: |
+            dist/*.zip
+            dist/*.zip.sha256
+
+  linux-static:
+    name: Linux x86_64 Static
+    runs-on: ubuntu-22.04
+    env:
+      QT_VER: "6.8.3"
+      QT_MINOR: "6.8"
+      QT_STATIC_DIR: ${{ github.workspace }}/.qt6-static
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux static build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            build-essential \
+            cmake \
+            ninja-build \
+            pkg-config \
+            perl \
+            python3 \
+            xz-utils \
+            libfdisk-dev \
+            libblkid-dev \
+            uuid-dev \
+            fdisk \
+            exfatprogs \
+            dosfstools \
+            libgl1-mesa-dev \
+            libegl1-mesa-dev \
+            libdbus-1-dev \
+            libssl-dev \
+            libfontconfig1-dev \
+            libfreetype6-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libx11-dev \
+            libx11-xcb-dev \
+            libxcb1-dev \
+            libxcb-cursor-dev \
+            libxcb-glx0-dev \
+            libxcb-icccm4-dev \
+            libxcb-image0-dev \
+            libxcb-keysyms1-dev \
+            libxcb-randr0-dev \
+            libxcb-render-util0-dev \
+            libxcb-render0-dev \
+            libxcb-shape0-dev \
+            libxcb-shm0-dev \
+            libxcb-sync-dev \
+            libxcb-util-dev \
+            libxcb-xfixes0-dev \
+            libxcb-xinerama0-dev \
+            libxcb-xinput-dev \
+            libxcb-xkb-dev \
+            libwayland-dev \
+            wayland-protocols
+
+      - name: Cache static Qt ${{ env.QT_VER }}
+        id: cache-qt
+        uses: actions/cache@v4
+        with:
+          path: ${{ env.QT_STATIC_DIR }}
+          key: linux-ubuntu2204-qt6-static-v1-${{ env.QT_VER }}
+
+      - name: Build static Qt ${{ env.QT_VER }} (qtbase, qtsvg, qtwayland)
+        if: steps.cache-qt.outputs.cache-hit != 'true'
+        run: |
+          mkdir -p /tmp/qt-src /tmp/qt-build
+          BASE_URL="https://download.qt.io/archive/qt/${QT_MINOR}/${QT_VER}/submodules"
+          for mod in qtbase qtsvg qtwayland; do
+            curl -fSL "${BASE_URL}/${mod}-everywhere-src-${QT_VER}.tar.xz" -o "/tmp/qt-src/${mod}.tar.xz"
+            tar -xf "/tmp/qt-src/${mod}.tar.xz" -C /tmp/qt-src
+          done
+
+          cmake -S "/tmp/qt-src/qtbase-everywhere-src-${QT_VER}" -B /tmp/qt-build/qtbase -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="${QT_STATIC_DIR}" \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DQT_BUILD_EXAMPLES=OFF \
+            -DQT_BUILD_TESTS=OFF \
+            -DQT_FEATURE_sql=OFF \
+            -DQT_FEATURE_printsupport=OFF \
+            -DQT_FEATURE_icu=OFF \
+            -DQT_FEATURE_system_zlib=OFF \
+            -DQT_FEATURE_system_pcre2=OFF \
+            -DQT_FEATURE_system_png=OFF \
+            -DQT_FEATURE_system_jpeg=OFF \
+            -DQT_FEATURE_system_harfbuzz=OFF \
+            -DQT_FEATURE_system_freetype=OFF \
+            -DQT_FEATURE_system_doubleconversion=OFF \
+            -DQT_FEATURE_dbus=ON \
+            -DQT_FEATURE_dbus_linked=OFF \
+            -DQT_FEATURE_openssl=ON \
+            -DQT_FEATURE_openssl_runtime=ON \
+            -DQT_FEATURE_openssl_linked=OFF \
+            -DQT_FEATURE_xcb=ON \
+            -DQT_FEATURE_xcb_xlib=ON \
+            -DQT_FEATURE_xkbcommon=ON \
+            -DQT_FEATURE_opengl=ON
+          cmake --build /tmp/qt-build/qtbase --parallel $(nproc)
+          cmake --install /tmp/qt-build/qtbase
+
+          cmake -S "/tmp/qt-src/qtsvg-everywhere-src-${QT_VER}" -B /tmp/qt-build/qtsvg -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="${QT_STATIC_DIR}" \
+            -DCMAKE_INSTALL_PREFIX="${QT_STATIC_DIR}" \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DQT_BUILD_EXAMPLES=OFF \
+            -DQT_BUILD_TESTS=OFF
+          cmake --build /tmp/qt-build/qtsvg --parallel $(nproc)
+          cmake --install /tmp/qt-build/qtsvg
+
+          cmake -S "/tmp/qt-src/qtwayland-everywhere-src-${QT_VER}" -B /tmp/qt-build/qtwayland -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH="${QT_STATIC_DIR}" \
+            -DCMAKE_INSTALL_PREFIX="${QT_STATIC_DIR}" \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DQT_BUILD_EXAMPLES=OFF \
+            -DQT_BUILD_TESTS=OFF \
+            -DQT_FEATURE_wayland_compositor=OFF
+          cmake --build /tmp/qt-build/qtwayland --parallel $(nproc)
+          cmake --install /tmp/qt-build/qtwayland
+
+          rm -rf /tmp/qt-src /tmp/qt-build
+
+      - name: Build static Linux binaries
+        run: |
+          "${QT_STATIC_DIR}/bin/qmake6" omsticker.pro CONFIG+=release CONFIG+=static_linux
+          make -j$(nproc)
+          strip build/omsticker build/omsticker-helper
+
+      - name: Verify static linkage (no Qt6/libfdisk/libstdc++ deps)
+        run: |
+          for bin in build/omsticker build/omsticker-helper; do
+            echo "=== $bin ==="
+            ldd "$bin"
+            if ldd "$bin" | grep -iE "libQt6|libfdisk|libblkid|libuuid|libstdc\+\+|libicu"; then
+              echo "ERROR: Unexpected dynamic library dependency in $bin"
+              exit 1
+            fi
+          done
+
+      - name: Build and run tests against static build
+        run: |
+          cd tests
+          "${QT_STATIC_DIR}/bin/qmake6" tests.pro CONFIG+=release CONFIG+=static_linux
+          make -j$(nproc)
+          ../build/omsticker-tests
+
+      - name: Package Linux static release
+        run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          if [[ "${GITHUB_REF_TYPE}" != "tag" ]]; then
+            VERSION="$(grep -oE '[0-9]+\.[0-9]+\.[0-9]+' src/shared/Version.h)"
+          fi
+          STAGE="omsticker-${VERSION}-linux-x86_64"
+          mkdir -p "dist/${STAGE}"
+          cp build/omsticker build/omsticker-helper data/omsticker.desktop data/icons/omsticker.svg README.md LICENSE "dist/${STAGE}/"
+          tar -C dist -czf "dist/${STAGE}.tar.gz" "${STAGE}"
+          (cd dist && sha256sum "${STAGE}.tar.gz" > "${STAGE}.tar.gz.sha256")
+          ls -lh dist/
+
+      - name: Upload Linux artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: omsticker-linux-x86_64-static
+          path: |
+            dist/*.tar.gz
+            dist/*.tar.gz.sha256
+
+  release:
+    name: Publish GitHub Release
+    needs: [linux-test, linux-static, windows-static]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            artifacts/*

@@ -13,7 +13,8 @@ Qt6 USB creator for [Omarchy](https://omarchy.org/). It writes a bootable Omarch
 - Progress, throughput, and time remaining for both download and write
 - Abort a write in progress (the stick is incomplete until you flash again)
 - Resume or start again after an abort, using synced checkpoints
-- Uses UDisks2, so you do not need a root-installed helper
+- Uses UDisks2 on Linux (no root-installed helper) and UAC elevation on Windows
+- Cross-platform: static release binaries built for Linux and Windows x86_64
 
 ## Requirements
 
@@ -71,6 +72,15 @@ Aborting during the image write leaves the stick unbootable until you resume or 
 ## How leftover space works
 
 The ISO is written raw. OmSticker then relocates the GPT backup header to the end of the drive and adds a data partition in the free space, so the rest of the stick can be used for files.
+
+## Tests
+
+```bash
+cd tests
+qmake6 tests.pro
+make -j$(nproc)
+../build/omsticker-tests
+```
 
 ## License
 

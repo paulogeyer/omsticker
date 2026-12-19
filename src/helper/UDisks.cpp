@@ -1,14 +1,21 @@
 #include "UDisks.h"
 #include "BlockDevice.h"
 
+#include <QCoreApplication>
+#include <QDBusArgument>
 #include <QDBusConnection>
 #include <QDBusMessage>
+#include <QDBusObjectPath>
+#include <QDBusPendingCall>
 #include <QDBusUnixFileDescriptor>
+#include <QDBusVariant>
+#include <QDir>
 #include <QElapsedTimer>
 #include <QFile>
 #include <QFileInfo>
 #include <QThread>
 #include <QVariant>
+#include <QXmlStreamReader>
 
 #include <fcntl.h>
 #include <unistd.h>
@@ -24,8 +31,13 @@ QString udisksFsType(const QString &filesystem)
     return filesystem;
 }
 
+struct MountEntry {
+    QString source;
+    QString target;
+};
+
 struct BusyNodes {
-    QStringList mounts;
+    QList<MountEntry> mounts;
     QStringList swaps;
 };
 
@@ -51,11 +63,18 @@ BusyNodes busyNodes(const QString &device)
             if (line.isEmpty())
                 continue;
             const QStringList parts = line.split(QLatin1Char(' '));
-            if (parts.isEmpty())
+            if (parts.size() < 2)
                 continue;
             const QString source = relatedTo(parts[0]);
-            if (!source.isEmpty() && !busy.mounts.contains(source))
-                busy.mounts << source;
+            if (source.isEmpty())
+                continue;
+            const QString target = unescapeMountField(parts[1]);
+            const bool exists = std::any_of(busy.mounts.cbegin(), busy.mounts.cend(),
+                                            [&](const MountEntry &entry) {
+                                                return entry.source == source && entry.target == target;
+                                            });
+            if (!exists)
+                busy.mounts.push_back({source, target});
         }
     }
 
@@ -74,11 +93,38 @@ BusyNodes busyNodes(const QString &device)
     return busy;
 }
 
+bool hasBlockHolders(const QString &device)
+{
+    const QString name = QFileInfo(device).fileName();
+    if (name.isEmpty())
+        return false;
+    const QDir holders(QStringLiteral("/sys/class/block/%1/holders").arg(name));
+    return !holders.entryList(QDir::Dirs | QDir::NoDotAndDotDot).isEmpty();
+}
+
+}
+
+QString UDisks::encodeBlockObjectName(const QString &name)
+{
+    const QByteArray bytes = name.toUtf8();
+    QString encoded;
+    encoded.reserve(bytes.size());
+    for (const char ch : bytes) {
+        const auto c = static_cast<unsigned char>(ch);
+        if ((c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_') {
+            encoded.append(QLatin1Char(ch));
+        } else {
+            encoded.append(QStringLiteral("_%1").arg(c, 2, 16, QLatin1Char('0')));
+        }
+    }
+    return encoded;
 }
 
 QString UDisks::blockPath(const QString &device) const
 {
-    return QStringLiteral("/org/freedesktop/UDisks2/block_devices/%1").arg(QFileInfo(device).fileName());
+    const QString canonical = QFileInfo(device).canonicalFilePath();
+    const QString name = QFileInfo(canonical.isEmpty() ? device : canonical).fileName();
+    return QStringLiteral("/org/freedesktop/UDisks2/block_devices/%1").arg(encodeBlockObjectName(name));
 }
 
 bool UDisks::call(const QString &path, const QString &interface, const QString &method,
@@ -89,10 +135,12 @@ bool UDisks::call(const QString &path, const QString &interface, const QString &
                                                           interface, method);
     message.setArguments(args);
     const QDBusMessage reply = QDBusConnection::systemBus().call(message, QDBus::Block, timeoutMs);
-    if (reply.type() == QDBusMessage::ErrorMessage) {
+    if (reply.type() != QDBusMessage::ReplyMessage) {
         error = reply.errorMessage();
         if (error.isEmpty())
             error = reply.errorName();
+        if (error.isEmpty())
+            error = QStringLiteral("D-Bus call to UDisks2 failed");
         return false;
     }
     if (replyOut)
@@ -111,24 +159,54 @@ bool UDisks::unmountTree(const QString &device)
             failures << QStringLiteral("%1 (%2)").arg(source, error);
     }
     const QString canonical = QFileInfo(device).canonicalFilePath();
-    QStringList mounts = busy.mounts;
-    std::sort(mounts.begin(), mounts.end(), [&](const QString &a, const QString &b) {
-        return isChildBlockDevice(canonical, a) < isChildBlockDevice(canonical, b);
+    QList<MountEntry> mounts = busy.mounts;
+    std::sort(mounts.begin(), mounts.end(), [&](const MountEntry &a, const MountEntry &b) {
+        const bool aDirect = isChildBlockDevice(canonical, a.source);
+        const bool bDirect = isChildBlockDevice(canonical, b.source);
+        if (aDirect != bDirect)
+            return !aDirect;
+        return a.target.size() > b.target.size();
     });
-    for (const QString &source : mounts) {
+    QStringList unmounted;
+    for (const MountEntry &entry : mounts) {
+        if (unmounted.contains(entry.source))
+            continue;
         const QVariantMap options{{QStringLiteral("force"), true}};
-        if (!call(blockPath(source), QStringLiteral("org.freedesktop.UDisks2.Filesystem"),
+        if (!call(blockPath(entry.source), QStringLiteral("org.freedesktop.UDisks2.Filesystem"),
                   QStringLiteral("Unmount"), {QVariant::fromValue(options)}))
-            failures << QStringLiteral("%1 (%2)").arg(source, error);
+            failures << QStringLiteral("%1 (%2)").arg(entry.source, error);
+        else
+            unmounted << entry.source;
     }
     if (!failures.isEmpty()) {
         error = QStringLiteral("Could not unmount the drive: %1").arg(failures.join(QStringLiteral("; ")));
         return false;
     }
+
+    // Lock any unlocked LUKS containers backed by this device or its partitions so O_EXCL can succeed.
+    const QStringList related = deviceAndHolders(device);
+    for (auto it = related.crbegin(); it != related.crend(); ++it) {
+        if (!hasBlockHolders(*it))
+            continue;
+        const QVariantMap options;
+        call(blockPath(*it), QStringLiteral("org.freedesktop.UDisks2.Encrypted"),
+             QStringLiteral("Lock"), {QVariant::fromValue(options)}, nullptr, 30000);
+    }
+    error.clear();
+
     const BusyNodes stillBusy = busyNodes(device);
     if (!stillBusy.mounts.isEmpty() || !stillBusy.swaps.isEmpty()) {
+        QStringList items;
+        for (const MountEntry &entry : stillBusy.mounts) {
+            if (!items.contains(entry.source))
+                items << entry.source;
+        }
+        for (const QString &swap : stillBusy.swaps) {
+            if (!items.contains(swap))
+                items << swap;
+        }
         error = QStringLiteral("Drive is still mounted or in use as swap: %1")
-                    .arg((stillBusy.mounts + stillBusy.swaps).join(QStringLiteral(", ")));
+                    .arg(items.join(QStringLiteral(", ")));
         return false;
     }
     return true;
@@ -181,12 +259,94 @@ bool UDisks::waitForBlock(const QString &device, int timeoutMs)
     return false;
 }
 
-bool UDisks::formatPartition(const QString &partition, const QString &filesystem, const QString &label)
+bool UDisks::formatPartition(const QString &partition, const QString &filesystem, const QString &label,
+                             const volatile sig_atomic_t *abortFlag)
 {
     QVariantMap options;
     if (!label.isEmpty())
         options.insert(QStringLiteral("label"), label);
     options.insert(QStringLiteral("update-partition-type"), true);
-    return call(blockPath(partition), QStringLiteral("org.freedesktop.UDisks2.Block"), QStringLiteral("Format"),
-                {udisksFsType(filesystem), QVariant::fromValue(options)}, nullptr, 600000);
+    if (!abortFlag) {
+        return call(blockPath(partition), QStringLiteral("org.freedesktop.UDisks2.Block"), QStringLiteral("Format"),
+                    {udisksFsType(filesystem), QVariant::fromValue(options)}, nullptr, 600000);
+    }
+
+    error.clear();
+    QDBusMessage message = QDBusMessage::createMethodCall(
+        QStringLiteral("org.freedesktop.UDisks2"), blockPath(partition),
+        QStringLiteral("org.freedesktop.UDisks2.Block"), QStringLiteral("Format"));
+    message.setArguments({udisksFsType(filesystem), QVariant::fromValue(options)});
+    QDBusPendingCall pending = QDBusConnection::systemBus().asyncCall(message, 600000);
+    while (!pending.isFinished()) {
+        if (*abortFlag) {
+            cancelJobs(partition);
+            error = QStringLiteral("Write aborted");
+            return false;
+        }
+        QCoreApplication::processEvents(QEventLoop::AllEvents, 100);
+        if (!pending.isFinished())
+            QThread::msleep(50);
+    }
+    const QDBusMessage reply = pending.reply();
+    if (reply.type() != QDBusMessage::ReplyMessage) {
+        error = reply.errorMessage();
+        if (error.isEmpty())
+            error = reply.errorName();
+        if (error.isEmpty())
+            error = QStringLiteral("D-Bus call to UDisks2 failed");
+        return false;
+    }
+    return true;
+}
+
+void UDisks::cancelJobs(const QString &device)
+{
+    if (device.isEmpty())
+        return;
+    const QString targetPath = blockPath(device);
+    QList<QVariant> introspectReply;
+    if (!call(QStringLiteral("/org/freedesktop/UDisks2/jobs"),
+              QStringLiteral("org.freedesktop.DBus.Introspectable"),
+              QStringLiteral("Introspect"), {}, &introspectReply, 2000)
+        || introspectReply.isEmpty()) {
+        return;
+    }
+    QStringList jobPaths;
+    QXmlStreamReader xml(introspectReply.first().toString());
+    while (!xml.atEnd()) {
+        xml.readNext();
+        if (xml.isStartElement() && xml.name() == QLatin1String("node")) {
+            const QString name = xml.attributes().value(QStringLiteral("name")).toString();
+            if (!name.isEmpty())
+                jobPaths << QStringLiteral("/org/freedesktop/UDisks2/jobs/%1").arg(name);
+        }
+    }
+    for (const QString &jobPath : jobPaths) {
+        QList<QVariant> objectsReply;
+        if (!call(jobPath, QStringLiteral("org.freedesktop.DBus.Properties"), QStringLiteral("Get"),
+                  {QStringLiteral("org.freedesktop.UDisks2.Job"), QStringLiteral("Objects")},
+                  &objectsReply, 2000)
+            || objectsReply.isEmpty()) {
+            continue;
+        }
+        const QVariant inner = objectsReply.first().value<QDBusVariant>().variant();
+        const auto arg = inner.value<QDBusArgument>();
+        bool matches = false;
+        arg.beginArray();
+        while (!arg.atEnd()) {
+            QDBusObjectPath objPath;
+            arg >> objPath;
+            if (objPath.path() == targetPath) {
+                matches = true;
+                break;
+            }
+        }
+        arg.endArray();
+        if (matches) {
+            const QVariantMap options;
+            call(jobPath, QStringLiteral("org.freedesktop.UDisks2.Job"), QStringLiteral("Cancel"),
+                 {QVariant::fromValue(options)}, nullptr, 2000);
+        }
+    }
+    error.clear();
 }

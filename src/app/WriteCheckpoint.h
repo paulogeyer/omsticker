@@ -2,6 +2,7 @@
 
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -26,21 +27,19 @@ struct WriteCheckpoint {
             return false;
         if (isoPath != iso || isoSize != size || isoMtime != mtime || deviceSize != driveSize)
             return false;
-        if (devicePath != device)
-            return false;
-        if (!deviceSerial.isEmpty() && !serial.isEmpty() && deviceSerial != serial)
-            return false;
-        return true;
+        if (!deviceSerial.isEmpty() && !serial.isEmpty())
+            return deviceSerial == serial;
+        return devicePath == device;
     }
 };
 
 inline bool sameCheckpointDevice(const WriteCheckpoint &a, const WriteCheckpoint &b)
 {
-    if (a.devicePath != b.devicePath || a.deviceSize != b.deviceSize)
+    if (a.deviceSize != b.deviceSize)
         return false;
-    if (!a.deviceSerial.isEmpty() && !b.deviceSerial.isEmpty() && a.deviceSerial != b.deviceSerial)
-        return false;
-    return true;
+    if (!a.deviceSerial.isEmpty() && !b.deviceSerial.isEmpty())
+        return a.deviceSerial == b.deviceSerial;
+    return a.devicePath == b.devicePath;
 }
 
 inline QString writeCheckpointPath()
@@ -74,9 +73,9 @@ inline QJsonObject checkpointToJson(const WriteCheckpoint &checkpoint)
             {QStringLiteral("offset"), checkpoint.offset}};
 }
 
-inline QVector<WriteCheckpoint> loadWriteCheckpoints()
+inline QVector<WriteCheckpoint> loadWriteCheckpoints(const QString &filePath = writeCheckpointPath())
 {
-    QFile file(writeCheckpointPath());
+    QFile file(filePath);
     QVector<WriteCheckpoint> checkpoints;
     if (!file.open(QIODevice::ReadOnly))
         return checkpoints;
@@ -94,39 +93,43 @@ inline QVector<WriteCheckpoint> loadWriteCheckpoints()
     return checkpoints;
 }
 
-inline void writeCheckpointFile(const QVector<WriteCheckpoint> &checkpoints)
+inline void writeCheckpointFile(const QVector<WriteCheckpoint> &checkpoints,
+                                const QString &filePath = writeCheckpointPath())
 {
+    QDir().mkpath(QFileInfo(filePath).absolutePath());
     QJsonArray array;
     const int limit = qMin(checkpoints.size(), 8);
     for (int i = 0; i < limit; ++i)
         array.append(checkpointToJson(checkpoints.at(i)));
-    QSaveFile file(writeCheckpointPath());
+    QSaveFile file(filePath);
     if (!file.open(QIODevice::WriteOnly))
         return;
     file.write(QJsonDocument(array).toJson(QJsonDocument::Compact));
     file.commit();
 }
 
-inline void saveWriteCheckpoint(const WriteCheckpoint &checkpoint)
+inline void saveWriteCheckpoint(const WriteCheckpoint &checkpoint,
+                                const QString &filePath = writeCheckpointPath())
 {
     QVector<WriteCheckpoint> kept;
     kept.push_back(checkpoint);
-    for (const WriteCheckpoint &existing : loadWriteCheckpoints()) {
+    for (const WriteCheckpoint &existing : loadWriteCheckpoints(filePath)) {
         if (!sameCheckpointDevice(existing, checkpoint))
             kept.push_back(existing);
     }
-    writeCheckpointFile(kept);
+    writeCheckpointFile(kept, filePath);
 }
 
-inline void clearWriteCheckpoint(const WriteCheckpoint &checkpoint)
+inline void clearWriteCheckpoint(const WriteCheckpoint &checkpoint,
+                                 const QString &filePath = writeCheckpointPath())
 {
     QVector<WriteCheckpoint> kept;
-    for (const WriteCheckpoint &existing : loadWriteCheckpoints()) {
+    for (const WriteCheckpoint &existing : loadWriteCheckpoints(filePath)) {
         if (!sameCheckpointDevice(existing, checkpoint))
             kept.push_back(existing);
     }
     if (kept.isEmpty())
-        QFile::remove(writeCheckpointPath());
+        QFile::remove(filePath);
     else
-        writeCheckpointFile(kept);
+        writeCheckpointFile(kept, filePath);
 }

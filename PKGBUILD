@@ -1,5 +1,5 @@
 pkgname=omsticker
-pkgver=0.9.2
+pkgver=0.9.3
 pkgrel=1
 pkgdesc="USB creator for Omarchy that writes an ISO and formats leftover space"
 arch=('x86_64' 'aarch64')

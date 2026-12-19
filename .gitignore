@@ -6,8 +6,12 @@ qrc_*.cpp
 Makefile
 src/app/Makefile
 src/helper/Makefile
+tests/Makefile
 src/app/omsticker
 src/helper/omsticker-helper
+tests/*.moc
+tests/moc_*
+tests/target_wrapper.sh
 .qmake.stash
 moc_predefs.h
 *.user

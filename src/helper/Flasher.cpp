@@ -6,26 +6,21 @@
 #include <QFile>
 #include <QFileInfo>
 #include <QProcess>
-#include <QRegularExpression>
 #include <QThread>
 
 #include <libfdisk.h>
 
 #include <cerrno>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
+#include <mutex>
 #include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
 
 namespace {
-
-void emitBytes(const QByteArray &bytes)
-{
-    fwrite(bytes.constData(), 1, static_cast<size_t>(bytes.size()), stdout);
-    fflush(stdout);
-}
 
 bool writeAll(int fd, const char *data, size_t len)
 {
@@ -46,12 +41,75 @@ bool writeAll(int fd, const char *data, size_t len)
     return true;
 }
 
+bool pwriteAll(int fd, const char *data, size_t len, off_t offset)
+{
+    size_t off = 0;
+    while (off < len) {
+        const ssize_t put = ::pwrite(fd, data + off, len - off, offset + static_cast<off_t>(off));
+        if (put < 0) {
+            if (errno == EINTR)
+                continue;
+            return false;
+        }
+        if (put == 0) {
+            errno = EIO;
+            return false;
+        }
+        off += static_cast<size_t>(put);
+    }
+    return true;
+}
+
+bool preadAll(int fd, char *data, size_t len, off_t offset)
+{
+    size_t off = 0;
+    while (off < len) {
+        const ssize_t got = ::pread(fd, data + off, len - off, offset + static_cast<off_t>(off));
+        if (got < 0) {
+            if (errno == EINTR)
+                continue;
+            return false;
+        }
+        if (got == 0)
+            return false;
+        off += static_cast<size_t>(got);
+    }
+    return true;
+}
+
+ssize_t readChunk(int fd, char *data, size_t len, int *errOut)
+{
+    while (true) {
+        const ssize_t got = ::read(fd, data, len);
+        if (got < 0) {
+            if (errno == EINTR) {
+                if (Flasher::abortRequested()) {
+                    if (errOut)
+                        *errOut = EINTR;
+                    return -1;
+                }
+                continue;
+            }
+            if (errOut)
+                *errOut = errno;
+            return -1;
+        }
+        if (errOut)
+            *errOut = 0;
+        return got;
+    }
+}
+
 QString probeFs(const QString &device)
 {
     QProcess process;
     process.start(QStringLiteral("lsblk"),
                   {QStringLiteral("-no"), QStringLiteral("FSTYPE"), device});
-    process.waitForFinished(4000);
+    if (!process.waitForFinished(4000)) {
+        process.kill();
+        process.waitForFinished(500);
+        return {};
+    }
     return QString::fromUtf8(process.readAllStandardOutput()).trimmed().toLower();
 }
 
@@ -70,64 +128,52 @@ bool isLinuxFs(const QString &filesystem)
 
 }
 
-bool Flasher::fail(const QString &message, bool clearCheckpoint)
+Flasher::~Flasher()
 {
-    QString text = message;
-    if (m_imageWritten && !text.contains(QStringLiteral("Image written"))) {
-        text = QStringLiteral("Image written, but the stick is not fully finished: %1. "
-                              "Flash again and choose Resume to finish leftover space.")
-                   .arg(message);
+    closeDevice(false);
+}
+
+void Flasher::closeDevice(bool syncFirst)
+{
+    if (m_devFd >= 0) {
+        if (syncFirst)
+            ::fsync(m_devFd);
+        ::close(m_devFd);
+        m_devFd = -1;
     }
-    emitBytes(proto::error(text, m_imageWritten, clearCheckpoint));
-    return false;
 }
 
 int Flasher::run()
 {
     if (!validateIso() || !validateDevice())
         return 1;
-    emitBytes(proto::status(QStringLiteral("Unmounting drive...")));
+    emitMessage(proto::status(QStringLiteral("Unmounting drive...")));
     if (!unmountDevice())
         return 1;
-    emitBytes(proto::status(QStringLiteral("Writing image...")));
-    if (!writeIso())
+    emitMessage(proto::status(QStringLiteral("Writing image...")));
+    if (!writeIso()) {
+        closeDevice(false);
         return 1;
+    }
     m_imageWritten = true;
     bool partitioned = true;
     if (makeDataPartition) {
-        emitBytes(proto::status(QStringLiteral("Creating data partition...")));
+        emitMessage(proto::status(QStringLiteral("Creating data partition...")));
         partitioned = createDataPartition();
+    } else {
+        closeDevice(true);
+        m_udisks.rescan(m_canonicalDevice);
     }
-    if (m_devFd >= 0) {
-        ::fsync(m_devFd);
-        ::close(m_devFd);
-        m_devFd = -1;
-    }
-    m_udisks.rescan(m_canonicalDevice);
+    closeDevice(true);
     if (!partitioned)
         return 1;
     if (makeDataPartition && !m_dataPartition.isEmpty()) {
-        emitBytes(proto::status(QStringLiteral("Formatting leftover space...")));
+        emitMessage(proto::status(QStringLiteral("Formatting leftover space...")));
         if (!formatDataPartition())
             return 1;
     }
-    emitBytes(proto::done(m_dataPartition, filesystem));
+    emitMessage(proto::done(m_dataPartition, filesystem));
     return 0;
-}
-
-bool Flasher::validateIso()
-{
-    QFile iso(isoPath);
-    if (!iso.open(QIODevice::ReadOnly))
-        return fail(QStringLiteral("Cannot open ISO: %1").arg(iso.errorString()));
-    if (iso.size() < 64 * 1024)
-        return fail(QStringLiteral("ISO is too small to be valid"));
-    if (!iso.seek(32769))
-        return fail(QStringLiteral("Cannot read ISO volume descriptor"));
-    const QByteArray magic = iso.read(5);
-    if (magic != QByteArrayLiteral("CD001"))
-        return fail(QStringLiteral("File is not a valid ISO 9660 image"));
-    return true;
 }
 
 bool Flasher::validateDevice()
@@ -144,6 +190,9 @@ bool Flasher::validateDevice()
     if (QFile::exists(QStringLiteral("/sys/class/block/%1/partition").arg(sysName)))
         return fail(QStringLiteral("Target must be the whole disk, not a partition"));
 
+    if (isReadOnlyBlockDevice(sysName))
+        return fail(QStringLiteral("Refusing to write to a read-only device"));
+
     if (holdsSystemMount(m_canonicalDevice))
         return fail(QStringLiteral("Refusing to write to a disk that holds a mounted system filesystem"));
 
@@ -156,14 +205,16 @@ bool Flasher::validateDevice()
     if (!allowed.contains(filesystem))
         return fail(QStringLiteral("Unsupported filesystem: %1").arg(filesystem));
 
-    const qint64 isoSize = QFileInfo(isoPath).size();
     QFile sizeFile(QStringLiteral("/sys/class/block/%1/size").arg(sysName));
     if (!sizeFile.open(QIODevice::ReadOnly))
         return fail(QStringLiteral("Cannot read device size"));
-    const quint64 devSize = sizeFile.readAll().trimmed().toULongLong() * 512ull;
+    bool ok = false;
+    const quint64 sectors = sizeFile.readAll().trimmed().toULongLong(&ok);
+    const quint64 devSize = ok ? sectors * 512ull : 0;
     if (devSize == 0)
         return fail(QStringLiteral("Cannot read device size"));
-    if (static_cast<quint64>(isoSize) > devSize)
+    m_devSize = devSize;
+    if (static_cast<quint64>(m_isoSize) > devSize)
         return fail(QStringLiteral("ISO is larger than the selected drive"));
     return true;
 }
@@ -176,7 +227,7 @@ bool Flasher::isUsbOrRemovable(const QString &sysName) const
 
     const QString deviceLink = QStringLiteral("/sys/class/block/%1/device").arg(sysName);
     const QString canonical = QFileInfo(deviceLink).canonicalFilePath().toLower();
-    if (canonical.contains(QLatin1String("usb")))
+    if (canonical.contains(QLatin1String("/usb")))
         return true;
 
     QFile uevent(QStringLiteral("/sys/class/block/%1/device/uevent").arg(sysName));
@@ -216,65 +267,61 @@ int Flasher::openDevice()
     return fd;
 }
 
-bool Flasher::verifyWrittenPrefix(int isoFd, int devFd, qint64 offset)
+bool Flasher::verifyWrittenPrefix(int isoFd, int devFd, qint64 offset, bool allowModifiedPartitionTable)
 {
-    constexpr qint64 window = 1 * 1024 * 1024;
-    auto same = [&](qint64 at, qint64 len) {
-        if (len <= 0)
-            return true;
-        QByteArray fromIso(static_cast<int>(len), Qt::Uninitialized);
-        QByteArray fromDev(static_cast<int>(len), Qt::Uninitialized);
-        if (::pread(isoFd, fromIso.data(), static_cast<size_t>(len), at) != len)
-            return false;
-        if (::pread(devFd, fromDev.data(), static_cast<size_t>(len), at) != len)
-            return false;
-        return fromIso == fromDev;
-    };
-    const qint64 head = qMin(window, offset);
-    if (!same(0, head))
-        return false;
-    if (offset > window && !same(offset - window, window))
-        return false;
-    return true;
+    return verifyWrittenPrefixIO(
+        [isoFd](qint64 at, char *buf, size_t len) { return preadAll(isoFd, buf, len, at); },
+        [devFd](qint64 at, char *buf, size_t len) { return preadAll(devFd, buf, len, at); },
+        offset, allowModifiedPartitionTable);
 }
 
 bool Flasher::writeIso()
 {
-    const int isoFd = ::open(QFile::encodeName(isoPath).constData(), O_RDONLY);
+    const int isoFd = ::open(QFile::encodeName(isoPath).constData(), O_RDONLY | O_CLOEXEC);
     if (isoFd < 0)
         return fail(QStringLiteral("Cannot open ISO for reading"));
-    m_devFd = openDevice();
-    if (m_devFd < 0) {
-        ::close(isoFd);
-        return fail(QStringLiteral("Cannot open device for writing: %1").arg(m_udisks.error));
-    }
-    const int devFd = m_devFd;
+    struct FdGuard {
+        int fd;
+        ~FdGuard()
+        {
+            if (fd >= 0)
+                ::close(fd);
+        }
+    } isoGuard{isoFd};
 
     struct stat st {};
-    if (::fstat(isoFd, &st) != 0) {
-        ::close(isoFd);
-        ::close(m_devFd);
-        m_devFd = -1;
+    if (::fstat(isoFd, &st) != 0)
         return fail(QStringLiteral("Cannot stat ISO"));
-    }
     const qint64 total = st.st_size;
+    if (total < 64 * 1024)
+        return fail(QStringLiteral("ISO is too small to be valid"));
+    if (m_devSize > 0 && static_cast<quint64>(total) > m_devSize)
+        return fail(QStringLiteral("ISO is larger than the selected drive"));
+    m_isoSize = total;
+
+    m_devFd = openDevice();
+    if (m_devFd < 0)
+        return fail(QStringLiteral("Cannot open device for writing: %1").arg(m_udisks.error));
+    const int devFd = m_devFd;
+
     qint64 written = resumeOffset;
     if (written < 0 || written > total)
         written = 0;
-    if (written > 0 && !verifyWrittenPrefix(isoFd, devFd, written)) {
-        ::close(isoFd);
+    const bool allowModifiedPt = (written == total);
+    if (written > 0 && !verifyWrittenPrefix(isoFd, devFd, written, allowModifiedPt)) {
+        closeDevice(false);
         return fail(QStringLiteral("Resume data does not match this drive. Start the write again."), true);
     }
     if (written == total) {
-        ::close(isoFd);
+        m_resumedFullImage = true;
         return true;
     }
     if (written > 0) {
         if (::lseek(isoFd, written, SEEK_SET) < 0 || ::lseek(devFd, written, SEEK_SET) < 0) {
-            ::close(isoFd);
+            closeDevice(false);
             return fail(QStringLiteral("Cannot seek to resume offset"));
         }
-        emitBytes(proto::progress(written, total, QStringLiteral("Resuming write..."), true));
+        emitMessage(proto::progress(written, total, QStringLiteral("Resuming write..."), true));
     }
 
     posix_fadvise(isoFd, 0, 0, POSIX_FADV_SEQUENTIAL);
@@ -288,42 +335,105 @@ bool Flasher::writeIso()
     int lastPercent = total > 0 ? static_cast<int>((written * 100) / total) : 0;
     QElapsedTimer tick;
     tick.start();
+
+    int readErr = 0;
     int slot = 0;
-    ssize_t pending = ::read(isoFd, buffers[0].data(),
-                             static_cast<size_t>(qMin<qint64>(bufSize, total - written)));
+    ssize_t pending = readChunk(isoFd, buffers[0].data(),
+                                static_cast<size_t>(qMin<qint64>(bufSize, total - written)), &readErr);
     if (pending < 0) {
-        ::close(isoFd);
-        return fail(QStringLiteral("ISO read failed: %1").arg(QString::fromLocal8Bit(strerror(errno))));
+        closeDevice(false);
+        if (abortRequested())
+            return fail(QStringLiteral("Write aborted."));
+        return fail(QStringLiteral("ISO read failed: %1").arg(QString::fromLocal8Bit(strerror(readErr))));
     }
 
+    std::mutex mtx;
+    std::condition_variable cv;
+    bool hasWork = false;
+    bool stopWorker = false;
+    int workSlot = 0;
+    size_t workSize = 0;
+    bool writeOk = true;
+    int writeErrno = 0;
+
+    std::thread writer([&] {
+        std::unique_lock<std::mutex> lock(mtx);
+        while (true) {
+            cv.wait(lock, [&] { return hasWork || stopWorker; });
+            if (!hasWork && stopWorker)
+                break;
+            const int activeSlot = workSlot;
+            const size_t activeSize = workSize;
+            lock.unlock();
+            const bool ok = writeAll(devFd, buffers[activeSlot].constData(), activeSize);
+            const int err = ok ? 0 : errno;
+            lock.lock();
+            if (!ok) {
+                writeOk = false;
+                writeErrno = err;
+            }
+            hasWork = false;
+            cv.notify_one();
+        }
+    });
+
+    struct WorkerJoiner {
+        std::mutex &mtx;
+        std::condition_variable &cv;
+        bool &stop;
+        std::thread &thread;
+        ~WorkerJoiner()
+        {
+            {
+                std::lock_guard<std::mutex> lock(mtx);
+                stop = true;
+            }
+            cv.notify_one();
+            if (thread.joinable())
+                thread.join();
+        }
+    } joiner{mtx, cv, stopWorker, writer};
+
     while (pending > 0) {
+        if (abortRequested()) {
+            closeDevice(false);
+            return fail(QStringLiteral("Write aborted."));
+        }
         const int writeSlot = slot;
         const ssize_t writeSize = pending;
-        bool writeOk = true;
-        int writeErrno = 0;
-        std::thread writer([&] {
-            if (!writeAll(devFd, buffers[writeSlot].constData(), static_cast<size_t>(writeSize))) {
-                writeOk = false;
-                writeErrno = errno;
-            }
-        });
+        {
+            std::lock_guard<std::mutex> lock(mtx);
+            workSlot = writeSlot;
+            workSize = static_cast<size_t>(writeSize);
+            hasWork = true;
+        }
+        cv.notify_one();
 
         slot ^= 1;
         const qint64 remaining = total - written - writeSize;
         ssize_t next = 0;
-        if (remaining > 0) {
-            next = ::read(isoFd, buffers[slot].data(),
-                          static_cast<size_t>(qMin<qint64>(bufSize, remaining)));
+        readErr = 0;
+        if (remaining > 0 && !abortRequested()) {
+            next = readChunk(isoFd, buffers[slot].data(),
+                             static_cast<size_t>(qMin<qint64>(bufSize, remaining)), &readErr);
         }
-        writer.join();
+
+        {
+            std::unique_lock<std::mutex> lock(mtx);
+            cv.wait(lock, [&] { return !hasWork; });
+        }
+
         if (!writeOk) {
-            ::close(isoFd);
-            errno = writeErrno;
-            return fail(QStringLiteral("Device write failed: %1").arg(QString::fromLocal8Bit(strerror(errno))));
+            closeDevice(false);
+            return fail(QStringLiteral("Device write failed: %1").arg(QString::fromLocal8Bit(strerror(writeErrno))));
+        }
+        if (abortRequested()) {
+            closeDevice(false);
+            return fail(QStringLiteral("Write aborted."));
         }
         if (next < 0) {
-            ::close(isoFd);
-            return fail(QStringLiteral("ISO read failed: %1").arg(QString::fromLocal8Bit(strerror(errno))));
+            closeDevice(false);
+            return fail(QStringLiteral("ISO read failed: %1").arg(QString::fromLocal8Bit(strerror(readErr))));
         }
 
 #ifdef __linux__
@@ -335,155 +445,240 @@ bool Flasher::writeIso()
         const bool showNow = syncNow || percent != lastPercent || tick.elapsed() >= 250;
         if (syncNow) {
             if (::fdatasync(devFd) != 0) {
-                ::close(isoFd);
-                return fail(QStringLiteral("fdatasync failed: %1").arg(QString::fromLocal8Bit(strerror(errno))));
+                const int syncErr = errno;
+                closeDevice(false);
+                return fail(QStringLiteral("fdatasync failed: %1").arg(QString::fromLocal8Bit(strerror(syncErr))));
             }
             lastSync = written;
         }
         if (showNow) {
             lastPercent = percent;
             tick.restart();
-            emitBytes(proto::progress(written, total, QStringLiteral("Writing image..."), syncNow));
+            emitMessage(proto::progress(written, total, QStringLiteral("Writing image..."), syncNow));
         }
         pending = next;
     }
 
     posix_fadvise(isoFd, 0, 0, POSIX_FADV_DONTNEED);
-    ::close(isoFd);
-    if (written != total)
+    if (written != total) {
+        closeDevice(false);
         return fail(QStringLiteral("ISO ended early at %1 of %2 bytes").arg(written).arg(total));
+    }
+    return true;
+}
+
+bool Flasher::partitionDiskImage(int fd, const QString &devName, const QString &filesystem,
+                                 const QString &sanitizedLabel, qint64 isoSize,
+                                 bool resumingAfterWrite, int *outPartnoOneBased, QString *outError)
+{
+    if (outPartnoOneBased)
+        *outPartnoOneBased = 0;
+    if (outError)
+        outError->clear();
+
+    auto setErr = [&](const QString &msg) {
+        if (outError)
+            *outError = msg;
+        return false;
+    };
+
+    struct fdisk_context *cxt = fdisk_new_context();
+    if (!cxt)
+        return setErr(QStringLiteral("Failed to allocate partition context"));
+    fdisk_disable_dialogs(cxt, 1);
+    fdisk_enable_bootbits_protection(cxt, 1);
+
+    ::fsync(fd);
+    ::lseek(fd, 0, SEEK_SET);
+    const int fdiskFd = ::dup(fd);
+    if (fdiskFd < 0) {
+        fdisk_unref_context(cxt);
+        return setErr(QStringLiteral("Failed to duplicate device descriptor"));
+    }
+    fdisk_enable_listonly(cxt, 1);
+    const int rc = fdisk_assign_device_by_fd(cxt, fdiskFd, devName.toUtf8().constData(), 0);
+    fdisk_enable_listonly(cxt, 0);
+    if (rc != 0) {
+        const int err = rc < 0 ? -rc : errno;
+        ::close(fdiskFd);
+        fdisk_unref_context(cxt);
+        return setErr(QStringLiteral("Failed to open partition table on device: %1")
+                          .arg(QString::fromLocal8Bit(strerror(err))));
+    }
+
+    struct ContextGuard {
+        struct fdisk_context *cxt;
+        int nosync = 0;
+        ~ContextGuard()
+        {
+            if (cxt) {
+                fdisk_deassign_device(cxt, nosync);
+                fdisk_unref_context(cxt);
+            }
+        }
+    } guard{cxt, 0};
+
+    if (!fdisk_has_label(cxt)) {
+        guard.nosync = 1;
+        return setErr(QStringLiteral("Image does not have a recognizable partition table"));
+    }
+
+    const fdisk_sector_t nsectors = fdisk_get_nsectors(cxt);
+    if (nsectors < 64) {
+        guard.nosync = 1;
+        return setErr(QStringLiteral("Device is too small to relocate the partition table"));
+    }
+
+    struct fdisk_label *label = fdisk_get_label(cxt, nullptr);
+    if (label)
+        fdisk_label_set_changed(label, 1);
+    if (fdisk_write_disklabel(cxt) != 0)
+        return setErr(QStringLiteral("Failed to relocate partition table to the end of the drive"));
+
+    const unsigned long sectorSize = fdisk_get_sector_size(cxt);
+    struct fdisk_table *frees = nullptr;
+    fdisk_sector_t bestStart = 0;
+    fdisk_sector_t bestSize = 0;
+    if (fdisk_get_freespaces(cxt, &frees) == 0 && frees) {
+        struct fdisk_iter *itr = fdisk_new_iter(FDISK_ITER_FORWARD);
+        struct fdisk_partition *fp = nullptr;
+        while (fdisk_table_next_partition(frees, itr, &fp) == 0) {
+            if (!fdisk_partition_is_freespace(fp) || !fdisk_partition_has_size(fp))
+                continue;
+            const fdisk_sector_t size = fdisk_partition_get_size(fp);
+            if (size > bestSize) {
+                bestSize = size;
+                bestStart = fdisk_partition_has_start(fp) ? fdisk_partition_get_start(fp) : 0;
+            }
+        }
+        fdisk_free_iter(itr);
+        fdisk_unref_table(frees);
+    }
+
+    constexpr quint64 kMinLeftoverBytes = 16ull * 1024ull * 1024ull;
+    const quint64 freeBytes = static_cast<quint64>(bestSize) * sectorSize;
+    if (freeBytes < kMinLeftoverBytes) {
+        if (resumingAfterWrite && isoSize > 0) {
+            struct fdisk_table *parts = nullptr;
+            if (fdisk_get_partitions(cxt, &parts) == 0 && parts) {
+                struct fdisk_iter *itr = fdisk_new_iter(FDISK_ITER_FORWARD);
+                struct fdisk_partition *p = nullptr;
+                int existingPartno = 0;
+                quint64 existingBestSize = 0;
+                while (fdisk_table_next_partition(parts, itr, &p) == 0) {
+                    if (!fdisk_partition_has_start(p) || !fdisk_partition_has_size(p)
+                        || !fdisk_partition_has_partno(p))
+                        continue;
+                    const quint64 pStartBytes = static_cast<quint64>(fdisk_partition_get_start(p)) * sectorSize;
+                    const quint64 pSizeBytes = static_cast<quint64>(fdisk_partition_get_size(p)) * sectorSize;
+                    const quint64 pEndBytes = pStartBytes + pSizeBytes;
+                    if (pEndBytes > static_cast<quint64>(isoSize) && pSizeBytes >= kMinLeftoverBytes
+                        && pSizeBytes > existingBestSize) {
+                        existingBestSize = pSizeBytes;
+                        existingPartno = static_cast<int>(fdisk_partition_get_partno(p)) + 1;
+                    }
+                }
+                fdisk_free_iter(itr);
+                fdisk_unref_table(parts);
+                if (existingPartno > 0) {
+                    fdisk_reread_partition_table(cxt);
+                    if (outPartnoOneBased)
+                        *outPartnoOneBased = existingPartno;
+                    return true;
+                }
+            }
+        }
+        return true;
+    }
+
+    // Zero the start of the new partition so stale superblocks from prior flashes do not trigger automount.
+    const size_t wipeLen = static_cast<size_t>(qMin<quint64>(1024ull * 1024ull, freeBytes));
+    const QByteArray zeros(static_cast<int>(wipeLen), '\0');
+    pwriteAll(fd, zeros.constData(), wipeLen, static_cast<off_t>(bestStart) * static_cast<off_t>(sectorSize));
+
+    struct fdisk_partition *pa = fdisk_new_partition();
+    if (!pa)
+        return setErr(QStringLiteral("Failed to allocate partition descriptor"));
+    fdisk_partition_set_start(pa, bestStart);
+    fdisk_partition_partno_follow_default(pa, 1);
+    fdisk_partition_end_follow_default(pa, 1);
+
+    label = fdisk_get_label(cxt, nullptr);
+    const bool isGpt = fdisk_is_label(cxt, GPT);
+    const bool isDos = fdisk_is_label(cxt, DOS);
+    if (isGpt && !sanitizedLabel.isEmpty())
+        fdisk_partition_set_name(pa, sanitizedLabel.toUtf8().constData());
+
+    const char *typeSpec = nullptr;
+    if (isGpt) {
+        typeSpec = isLinuxFs(filesystem) ? "0FC63DAF-8483-4772-8E79-3D69D8477DE4"
+                                         : "EBD0A0A2-B9E5-4433-87C0-68B6B72699C7";
+    } else if (isDos) {
+        if (isLinuxFs(filesystem))
+            typeSpec = "83";
+        else if (filesystem == QLatin1String("fat32"))
+            typeSpec = "0c";
+        else
+            typeSpec = "07";
+    }
+    if (typeSpec && label) {
+        struct fdisk_parttype *type = fdisk_label_parse_parttype(label, typeSpec);
+        if (type) {
+            fdisk_partition_set_type(pa, type);
+            fdisk_unref_parttype(type);
+        }
+    }
+
+    size_t partno = 0;
+    const int addRc = fdisk_add_partition(cxt, pa, &partno);
+    fdisk_unref_partition(pa);
+    if (addRc != 0)
+        return setErr(QStringLiteral("Failed to add a data partition in leftover space"));
+
+    if (fdisk_write_disklabel(cxt) != 0)
+        return setErr(QStringLiteral("Failed to write updated partition table"));
+
+    fdisk_reread_partition_table(cxt);
+    if (outPartnoOneBased)
+        *outPartnoOneBased = static_cast<int>(partno) + 1;
     return true;
 }
 
 bool Flasher::createDataPartition()
 {
-    struct fdisk_context *cxt = fdisk_new_context();
-    if (!cxt)
-        return fail(QStringLiteral("Failed to allocate partition context"));
-    fdisk_disable_dialogs(cxt, 1);
-    fdisk_enable_bootbits_protection(cxt, 1);
-
     if (!m_udisks.unmountTree(m_canonicalDevice)) {
-        fdisk_unref_context(cxt);
         return fail(m_udisks.error.isEmpty() ? QStringLiteral("Could not unmount the drive before partitioning")
                                              : m_udisks.error);
     }
     if (m_devFd < 0)
         m_devFd = openDevice();
-    if (m_devFd < 0) {
-        fdisk_unref_context(cxt);
+    if (m_devFd < 0)
         return fail(QStringLiteral("Cannot reopen device to partition leftover space: %1").arg(m_udisks.error));
-    }
-    ::fsync(m_devFd);
-    ::lseek(m_devFd, 0, SEEK_SET);
-    const int fdiskFd = ::dup(m_devFd);
-    if (fdiskFd < 0) {
-        fdisk_unref_context(cxt);
-        return fail(QStringLiteral("Failed to duplicate device descriptor"));
-    }
-    fdisk_enable_listonly(cxt, 1);
-    const int rc = fdisk_assign_device_by_fd(cxt, fdiskFd, m_canonicalDevice.toUtf8().constData(), 0);
-    fdisk_enable_listonly(cxt, 0);
-    if (rc != 0) {
-        ::close(fdiskFd);
-        fdisk_unref_context(cxt);
-        return fail(QStringLiteral("Failed to open partition table on device: %1")
-                        .arg(QString::fromLocal8Bit(strerror(rc < 0 ? -rc : errno))));
+
+    int partnoOneBased = 0;
+    QString err;
+    if (!partitionDiskImage(m_devFd, m_canonicalDevice, filesystem, sanitizedLabel(), m_isoSize,
+                            m_resumedFullImage, &partnoOneBased, &err)) {
+        return fail(err);
     }
 
-    const fdisk_sector_t nsectors = fdisk_get_nsectors(cxt);
-    if (nsectors < 64) {
-        fdisk_deassign_device(cxt, 1);
-        fdisk_unref_context(cxt);
-        return fail(QStringLiteral("Device is too small to relocate the partition table"));
-    }
-    fdisk_set_last_lba(cxt, nsectors - 1);
-    struct fdisk_label *label = fdisk_get_label(cxt, nullptr);
-    if (label)
-        fdisk_label_set_changed(label, 1);
-    if (fdisk_write_disklabel(cxt) != 0) {
-        fdisk_deassign_device(cxt, 0);
-        fdisk_unref_context(cxt);
-        return fail(QStringLiteral("Failed to relocate partition table to the end of the drive"));
-    }
-    struct fdisk_table *frees = nullptr;
-    if (fdisk_get_freespaces(cxt, &frees) != 0 || !frees) {
-        fdisk_deassign_device(cxt, 0);
-        fdisk_unref_context(cxt);
-        m_dataPartition.clear();
-        return true;
-    }
-
-    struct fdisk_iter *itr = fdisk_new_iter(FDISK_ITER_FORWARD);
-    struct fdisk_partition *fp = nullptr;
-    fdisk_sector_t bestStart = 0;
-    fdisk_sector_t bestSize = 0;
-    while (fdisk_table_next_partition(frees, itr, &fp) == 0) {
-        if (!fdisk_partition_is_freespace(fp) || !fdisk_partition_has_size(fp))
-            continue;
-        const fdisk_sector_t size = fdisk_partition_get_size(fp);
-        if (size > bestSize) {
-            bestSize = size;
-            bestStart = fdisk_partition_has_start(fp) ? fdisk_partition_get_start(fp) : 0;
-        }
-    }
-    fdisk_free_iter(itr);
-    fdisk_unref_table(frees);
-
-    const unsigned long sectorSize = fdisk_get_sector_size(cxt);
-    const quint64 freeBytes = static_cast<quint64>(bestSize) * sectorSize;
-    if (freeBytes < 16ull * 1024ull * 1024ull) {
-        fdisk_deassign_device(cxt, 0);
-        fdisk_unref_context(cxt);
-        m_dataPartition.clear();
-        return true;
-    }
-
-    struct fdisk_partition *pa = fdisk_new_partition();
-    fdisk_partition_set_start(pa, bestStart);
-    fdisk_partition_set_size(pa, bestSize);
-    fdisk_partition_partno_follow_default(pa, 1);
-    fdisk_partition_end_follow_default(pa, 1);
-    fdisk_partition_set_name(pa, sanitizedLabel().toUtf8().constData());
-
-    label = fdisk_get_label(cxt, nullptr);
-    const char *typeName = isLinuxFs(filesystem) ? "linux" : "msftdata";
-    struct fdisk_parttype *type = fdisk_label_parse_parttype(label, typeName);
-    if (type) {
-        fdisk_partition_set_type(pa, type);
-        fdisk_unref_parttype(type);
-    }
-
-    size_t partno = 0;
-    if (fdisk_add_partition(cxt, pa, &partno) != 0) {
-        fdisk_unref_partition(pa);
-        fdisk_deassign_device(cxt, 0);
-        fdisk_unref_context(cxt);
-        return fail(QStringLiteral("Failed to add a data partition in leftover space"));
-    }
-    fdisk_unref_partition(pa);
-
-    if (fdisk_write_disklabel(cxt) != 0) {
-        fdisk_deassign_device(cxt, 0);
-        fdisk_unref_context(cxt);
-        return fail(QStringLiteral("Failed to write updated partition table"));
-    }
-    fdisk_reread_partition_table(cxt);
-    fdisk_deassign_device(cxt, 0);
-    fdisk_unref_context(cxt);
-
-    if (m_devFd >= 0) {
-        ::fsync(m_devFd);
-        ::close(m_devFd);
-        m_devFd = -1;
-    }
+    closeDevice(true);
     ::sync();
 
-    m_dataPartition = partitionNode(static_cast<int>(partno) + 1);
+    if (partnoOneBased <= 0) {
+        m_dataPartition.clear();
+        m_udisks.rescan(m_canonicalDevice);
+        return true;
+    }
+
+    m_dataPartition = partitionNode(partnoOneBased);
     m_udisks.rescan(m_canonicalDevice);
     QProcess::execute(QStringLiteral("udevadm"), {QStringLiteral("settle"), QStringLiteral("--timeout=10")});
-    for (int i = 0; i < 50 && !QFile::exists(m_dataPartition); ++i)
+    for (int i = 0; i < 50 && !QFile::exists(m_dataPartition); ++i) {
+        if (abortRequested())
+            return fail(QStringLiteral("Write aborted."));
         QThread::msleep(200);
+    }
     if (!QFile::exists(m_dataPartition))
         return fail(QStringLiteral("Data partition did not appear after partitioning"));
     m_udisks.waitForBlock(m_dataPartition, 20000);
@@ -492,26 +687,40 @@ bool Flasher::createDataPartition()
 
 bool Flasher::formatDataPartition()
 {
-    if (!m_udisks.unmountTree(m_canonicalDevice))
+    if (abortRequested())
+        return fail(QStringLiteral("Write aborted."));
+
+    QProcess::execute(QStringLiteral("udevadm"), {QStringLiteral("settle"), QStringLiteral("--timeout=10")});
+    m_udisks.waitForBlock(m_dataPartition, 20000);
+    if (!m_udisks.unmountTree(m_canonicalDevice)) {
         return fail(m_udisks.error.isEmpty()
                         ? QStringLiteral("Image written, but the drive was still mounted")
                         : QStringLiteral("Image written, but the drive was still mounted: %1").arg(m_udisks.error));
-    m_udisks.rescan(m_canonicalDevice);
-    QProcess::execute(QStringLiteral("udevadm"), {QStringLiteral("settle"), QStringLiteral("--timeout=10")});
-    m_udisks.waitForBlock(m_dataPartition, 20000);
+    }
 
     const QString want = expectedFs(filesystem);
-    const bool formatted = m_udisks.formatPartition(m_dataPartition, filesystem, sanitizedLabel());
+    const bool formatted = m_udisks.formatPartition(m_dataPartition, filesystem, sanitizedLabel(),
+                                                    Flasher::abortFlagPtr());
     const QString formatError = m_udisks.error;
-    const bool timedOut = formatError.contains(QStringLiteral("Timed out"), Qt::CaseInsensitive);
-    if (formatted || probeFs(m_dataPartition) == want)
+    if (abortRequested())
+        return fail(QStringLiteral("Write aborted."));
+    if (formatted)
         return true;
-    const int probes = timedOut ? 30 : 4;
-    for (int i = 0; i < probes; ++i) {
-        QThread::msleep(timedOut ? 2000 : 500);
-        m_udisks.rescan(m_canonicalDevice);
+
+    const bool timedOut = formatError.contains(QStringLiteral("Timed out"), Qt::CaseInsensitive);
+    if (timedOut) {
         if (probeFs(m_dataPartition) == want)
             return true;
+        for (int i = 0; i < 30; ++i) {
+            if (abortRequested()) {
+                m_udisks.cancelJobs(m_dataPartition);
+                return fail(QStringLiteral("Write aborted."));
+            }
+            QThread::msleep(2000);
+            m_udisks.rescan(m_canonicalDevice);
+            if (probeFs(m_dataPartition) == want)
+                return true;
+        }
     }
     return fail(QStringLiteral("Image written, but formatting leftover space failed: %1").arg(formatError));
 }
@@ -519,21 +728,7 @@ bool Flasher::formatDataPartition()
 QString Flasher::partitionNode(int partnoOneBased) const
 {
     const QString name = QFileInfo(m_canonicalDevice).fileName();
-    if (name.contains(QRegularExpression(QStringLiteral(R"(\d$)"))))
+    if (!name.isEmpty() && name.back().isDigit())
         return m_canonicalDevice + QLatin1Char('p') + QString::number(partnoOneBased);
     return m_canonicalDevice + QString::number(partnoOneBased);
-}
-
-QString Flasher::sanitizedLabel() const
-{
-    QString value = label.trimmed();
-    if (value.isEmpty())
-        return {};
-    if (filesystem == QLatin1String("fat32"))
-        return value.left(11).toUpper();
-    if (filesystem == QLatin1String("exfat"))
-        return value.left(15);
-    if (filesystem == QLatin1String("ext4") || filesystem == QLatin1String("xfs"))
-        return value.left(16);
-    return value.left(32);
 }

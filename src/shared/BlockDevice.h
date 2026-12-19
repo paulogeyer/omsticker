@@ -3,7 +3,6 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
-#include <QRegularExpression>
 #include <QSet>
 #include <QString>
 #include <QStringList>
@@ -18,10 +17,42 @@ inline bool isChildBlockDevice(const QString &disk, const QString &node)
     const QString nodeName = QFileInfo(node).fileName();
     if (diskName.isEmpty() || nodeName.isEmpty())
         return false;
-    if (diskName.contains(QRegularExpression(QStringLiteral(R"(\d$)"))))
-        return nodeName.startsWith(diskName + QLatin1Char('p'))
-            && nodeName.mid(diskName.size() + 1).toInt() > 0;
-    return nodeName.startsWith(diskName) && nodeName.mid(diskName.size()).toInt() > 0;
+    QString suffix;
+    if (diskName.back().isDigit()) {
+        if (!nodeName.startsWith(diskName + QLatin1Char('p')))
+            return false;
+        suffix = nodeName.mid(diskName.size() + 1);
+    } else {
+        if (!nodeName.startsWith(diskName))
+            return false;
+        suffix = nodeName.mid(diskName.size());
+    }
+    if (suffix.isEmpty())
+        return false;
+    for (const QChar c : suffix) {
+        if (!c.isDigit())
+            return false;
+    }
+    bool ok = false;
+    return suffix.toInt(&ok) > 0 && ok;
+}
+
+inline QString unescapeMountField(QString field)
+{
+    field.replace(QStringLiteral("\\040"), QStringLiteral(" "));
+    field.replace(QStringLiteral("\\011"), QStringLiteral("\t"));
+    field.replace(QStringLiteral("\\012"), QStringLiteral("\n"));
+    field.replace(QStringLiteral("\\134"), QStringLiteral("\\"));
+    return field;
+}
+
+#ifndef Q_OS_WIN
+inline bool isReadOnlyBlockDevice(const QString &sysName)
+{
+    if (sysName.isEmpty())
+        return false;
+    QFile ro(QStringLiteral("/sys/class/block/%1/ro").arg(sysName));
+    return ro.open(QIODevice::ReadOnly) && ro.readAll().trimmed() == QByteArrayLiteral("1");
 }
 
 inline void collectBlockHolders(const QString &sysName, QSet<QString> &seen, QStringList &nodes)
@@ -56,15 +87,6 @@ inline QStringList deviceAndHolders(const QString &device)
     return nodes;
 }
 
-inline QString unescapeMountField(QString field)
-{
-    field.replace(QStringLiteral("\\040"), QStringLiteral(" "));
-    field.replace(QStringLiteral("\\011"), QStringLiteral("\t"));
-    field.replace(QStringLiteral("\\012"), QStringLiteral("\n"));
-    field.replace(QStringLiteral("\\134"), QStringLiteral("\\"));
-    return field;
-}
-
 inline bool holdsSystemMount(const QString &device)
 {
     const QString canonical = QFileInfo(device).canonicalFilePath();
@@ -83,7 +105,9 @@ inline bool holdsSystemMount(const QString &device)
                                          QStringLiteral("/home"),
                                          QStringLiteral("/usr"),
                                          QStringLiteral("/var"),
-                                         QStringLiteral("/nix")};
+                                         QStringLiteral("/nix"),
+                                         QStringLiteral("/run/archiso/bootmnt"),
+                                         QStringLiteral("/run/archiso/img_dev")};
     while (!mounts.atEnd()) {
         const QString line = QString::fromUtf8(mounts.readLine()).trimmed();
         if (line.isEmpty())
@@ -101,3 +125,4 @@ inline bool holdsSystemMount(const QString &device)
     }
     return false;
 }
+#endif

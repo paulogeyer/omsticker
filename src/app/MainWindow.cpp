@@ -89,8 +89,26 @@ const FsChoice kFilesystems[] = {
 
 bool hasMkfs(const char *binary)
 {
-    return !QStandardPaths::findExecutable(QString::fromUtf8(binary)).isEmpty();
+#ifdef Q_OS_WIN
+    const QLatin1String bin(binary);
+    return bin == QLatin1String("mkfs.exfat") || bin == QLatin1String("mkfs.fat")
+        || bin == QLatin1String("mkfs.ntfs");
+#else
+    const QString name = QString::fromUtf8(binary);
+    if (!QStandardPaths::findExecutable(name).isEmpty())
+        return true;
+    return !QStandardPaths::findExecutable(
+                name, {QStringLiteral("/usr/sbin"), QStringLiteral("/sbin")})
+                .isEmpty();
+#endif
 }
+
+constexpr int kScanIntervalMs =
+#ifdef Q_OS_WIN
+    4000;
+#else
+    2500;
+#endif
 
 }
 
@@ -214,7 +232,7 @@ MainWindow::MainWindow(QWidget *parent)
         const QString path = QFileDialog::getOpenFileName(
             this, QStringLiteral("Select ISO"),
             isoDownloadDir(),
-            QStringLiteral("Disk images (*.iso *.img)"));
+            QStringLiteral("ISO images (*.iso)"));
         if (!path.isEmpty())
             setIsoPath(path);
     });
@@ -238,13 +256,16 @@ MainWindow::MainWindow(QWidget *parent)
                     : QStringLiteral("Downloading Omarchy %1 (%2)...");
                 setStatus(text.arg(version, fileName));
             });
+    connect(&m_downloader, &IsoDownloader::statusChanged, this, [this](const QString &message) {
+        setStatus(message);
+    });
     connect(&m_downloader, &IsoDownloader::progressChanged, this,
             [this](qint64 received, qint64 total) {
                 if (!m_downloadClock.isValid())
                     m_downloadClock.start();
                 if (total > 0) {
                     m_progress->setRange(0, 100);
-                    m_progress->setValue(static_cast<int>((received * 100) / total));
+                    m_progress->setValue(qBound(0, static_cast<int>((received * 100) / total), 100));
                 } else {
                     m_progress->setRange(0, 0);
                 }
@@ -312,7 +333,7 @@ MainWindow::MainWindow(QWidget *parent)
         m_flashButton->setText(QStringLiteral("Flash USB Stick"));
         setBusy(false);
         if (m_scanTimer)
-            m_scanTimer->start(2500);
+            m_scanTimer->start(kScanIntervalMs);
         QString text = message;
         if (!ok && m_flash.cancelled()) {
             if (m_writeCheckpoint.isoSize > 0 && m_writeCheckpoint.offset >= m_writeCheckpoint.isoSize) {
@@ -342,7 +363,7 @@ MainWindow::MainWindow(QWidget *parent)
 
     m_scanTimer = new QTimer(this);
     connect(m_scanTimer, &QTimer::timeout, &m_scanner, &DeviceScanner::refresh);
-    m_scanTimer->start(2500);
+    m_scanTimer->start(kScanIntervalMs);
     m_scanner.refresh();
     detectExistingIso();
     updateSpaceHint();
@@ -355,7 +376,6 @@ void MainWindow::rebuildDriveList()
     for (const UsbDrive &drive : m_scanner.drives()) {
         m_driveCombo->addItem(drive.displayName(), drive.byId.isEmpty() ? drive.path : drive.byId);
         m_driveCombo->setItemData(m_driveCombo->count() - 1, drive.sizeBytes, Qt::UserRole + 1);
-        m_driveCombo->setItemData(m_driveCombo->count() - 1, drive.path, Qt::UserRole + 2);
         m_driveCombo->setItemData(m_driveCombo->count() - 1, drive.serial, Qt::UserRole + 3);
     }
     if (m_driveCombo->count() == 0)
@@ -402,15 +422,31 @@ void MainWindow::setBusy(bool busy)
 
 void MainWindow::updateSpaceHint()
 {
-    const QFileInfo iso(m_isoEdit->text());
-    if (iso.exists()) {
+    auto setLabelRole = [](QLabel *label, const QString &role) {
+        if (label->objectName() == role)
+            return;
+        label->setObjectName(role);
+        label->style()->unpolish(label);
+        label->style()->polish(label);
+    };
+
+    const QString isoText = m_isoEdit->text().trimmed();
+    const QFileInfo iso(isoText);
+    const bool validIso = !isoText.isEmpty() && iso.exists() && iso.isFile();
+    if (isoText.isEmpty()) {
+        m_isoHint->setText(QStringLiteral("Drop an .iso here, browse, or download."));
+        setLabelRole(m_isoHint, QStringLiteral("hint"));
+    } else if (validIso) {
         m_isoHint->setText(QStringLiteral("%1 · %2")
                                .arg(iso.fileName(), QLocale().formattedDataSize(iso.size())));
-        m_isoHint->setObjectName(QStringLiteral("hint"));
+        setLabelRole(m_isoHint, QStringLiteral("hint"));
+    } else {
+        m_isoHint->setText(QStringLiteral("ISO file not found."));
+        setLabelRole(m_isoHint, QStringLiteral("warning"));
     }
 
     const qint64 driveSize = selectedDriveSize();
-    const qint64 isoSize = iso.exists() ? iso.size() : 0;
+    const qint64 isoSize = validIso ? iso.size() : 0;
     const bool canFormat = m_fsCombo->count() > 0;
     if (!canFormat) {
         m_dataCheck->setChecked(false);
@@ -420,18 +456,27 @@ void MainWindow::updateSpaceHint()
     m_labelEdit->setEnabled(canFormat && m_dataCheck->isChecked() && !m_flash.running() && !m_downloader.running());
     if (!canFormat) {
         m_spaceHint->setText(QStringLiteral("No mkfs tool is installed, so leftover space cannot be formatted."));
+        setLabelRole(m_spaceHint, QStringLiteral("hint"));
         return;
     }
 
     if (driveSize <= 0) {
         m_spaceHint->setText(QStringLiteral("Plug in a USB stick to continue."));
+        setLabelRole(m_spaceHint, QStringLiteral("hint"));
         return;
     }
     if (isoSize <= 0) {
         m_spaceHint->setText(QStringLiteral("Select an ISO to estimate leftover space."));
+        setLabelRole(m_spaceHint, QStringLiteral("hint"));
         return;
     }
     const qint64 leftover = driveSize - isoSize;
+    if (leftover < 0) {
+        m_spaceHint->setText(QStringLiteral("ISO is larger than the selected drive."));
+        setLabelRole(m_spaceHint, QStringLiteral("warning"));
+        return;
+    }
+    setLabelRole(m_spaceHint, QStringLiteral("hint"));
     if (leftover < 16ll * 1024 * 1024) {
         m_spaceHint->setText(QStringLiteral("This drive is barely larger than the ISO. Leftover space may be too small."));
         return;
@@ -449,7 +494,8 @@ void MainWindow::updateSpaceHint()
 void MainWindow::flash()
 {
     const QString iso = m_isoEdit->text().trimmed();
-    if (!QFileInfo::exists(iso)) {
+    const QFileInfo isoInfo(iso);
+    if (iso.isEmpty() || !isoInfo.exists() || !isoInfo.isFile()) {
         QMessageBox::warning(this, QStringLiteral("Missing ISO"), QStringLiteral("Choose a valid ISO image first."));
         return;
     }
@@ -463,13 +509,32 @@ void MainWindow::flash()
                              QStringLiteral("Install an mkfs tool, or turn off leftover space."));
         return;
     }
-    const QFileInfo isoInfo(iso);
     const QString isoAbs = isoInfo.absoluteFilePath();
     const qint64 isoSize = isoInfo.size();
     const qint64 isoMtime = isoInfo.lastModified().toSecsSinceEpoch();
     const QString serial = selectedDriveSerial();
     const qint64 driveSize = selectedDriveSize();
     const qint64 leftover = driveSize - isoSize;
+    if (leftover < 0) {
+        QMessageBox::warning(this, QStringLiteral("Drive too small"),
+                             QStringLiteral("The selected ISO is larger than this USB drive."));
+        return;
+    }
+
+    if (m_scanTimer)
+        m_scanTimer->stop();
+    bool started = false;
+    struct TimerRestarter {
+        QTimer *timer;
+        bool &started;
+        ~TimerRestarter()
+        {
+            if (!started && timer)
+                timer->start(kScanIntervalMs);
+        }
+    } restarter{m_scanTimer, started};
+
+    const QString volumeLabel = m_labelEdit->text().trimmed();
 
     qint64 offset = 0;
     WriteCheckpoint previous;
@@ -503,11 +568,10 @@ void MainWindow::flash()
 
     if (offset == 0) {
         QString extra;
-        if (m_dataCheck->isChecked() && leftover > 16ll * 1024 * 1024) {
+        if (m_dataCheck->isChecked() && leftover >= 16ll * 1024 * 1024) {
             extra = QStringLiteral("\n\nLeftover %1 will be formatted as %2 (%3).")
                         .arg(QLocale().formattedDataSize(leftover), m_fsCombo->currentText(),
-                             m_labelEdit->text().trimmed().isEmpty() ? QStringLiteral("unlabeled")
-                                                                     : m_labelEdit->text().trimmed());
+                             volumeLabel.isEmpty() ? QStringLiteral("unlabeled") : volumeLabel);
         }
         const auto answer = QMessageBox::warning(
             this, QStringLiteral("Erase USB drive?"),
@@ -528,17 +592,14 @@ void MainWindow::flash()
     saveWriteCheckpoint(m_writeCheckpoint);
     m_writeOffsetStart = offset;
 
+    started = true;
     setBusy(true);
-    if (m_scanTimer)
-        m_scanTimer->stop();
     m_flashButton->setEnabled(true);
     m_flashButton->setText(QStringLiteral("Abort write"));
     m_progress->setValue(isoSize > 0 ? static_cast<int>((offset * 100) / isoSize) : 0);
     m_writeClock.invalidate();
     setStatus(offset > 0 ? QStringLiteral("Resuming...") : QStringLiteral("Starting..."));
-    m_flash.start(isoAbs, device, selectedFilesystem(),
-                  m_labelEdit->text().trimmed().isEmpty() ? QStringLiteral("OMARCHY")
-                                                          : m_labelEdit->text().trimmed(),
+    m_flash.start(isoAbs, device, selectedFilesystem(), volumeLabel,
                   m_dataCheck->isChecked(), offset);
 }
 
@@ -590,7 +651,7 @@ bool MainWindow::confirmAbort()
 
 void MainWindow::abortWrite()
 {
-    if (!m_flash.running() || !confirmAbort())
+    if (!m_flash.running() || !confirmAbort() || !m_flash.running())
         return;
     m_flashButton->setEnabled(false);
     setStatus(QStringLiteral("Aborting..."));
@@ -604,7 +665,8 @@ void MainWindow::closeEvent(QCloseEvent *event)
             event->ignore();
             return;
         }
-        m_flash.cancel();
+        if (m_flash.running())
+            m_flash.cancel();
     }
     if (m_downloader.running())
         m_downloader.cancel();
@@ -613,17 +675,24 @@ void MainWindow::closeEvent(QCloseEvent *event)
 
 void MainWindow::dragEnterEvent(QDragEnterEvent *event)
 {
-    if (event->mimeData()->hasUrls())
+    if (m_flash.running() || m_downloader.running() || !event->mimeData()->hasUrls())
+        return;
+    const auto urls = event->mimeData()->urls();
+    if (urls.isEmpty())
+        return;
+    const QString path = urls.first().toLocalFile();
+    if (path.endsWith(QLatin1String(".iso"), Qt::CaseInsensitive))
         event->acceptProposedAction();
 }
 
 void MainWindow::dropEvent(QDropEvent *event)
 {
+    if (m_flash.running() || m_downloader.running())
+        return;
     const auto urls = event->mimeData()->urls();
     if (urls.isEmpty())
         return;
     const QString path = urls.first().toLocalFile();
-    if (path.endsWith(QLatin1String(".iso"), Qt::CaseInsensitive)
-        || path.endsWith(QLatin1String(".img"), Qt::CaseInsensitive))
+    if (path.endsWith(QLatin1String(".iso"), Qt::CaseInsensitive))
         setIsoPath(path);
 }
