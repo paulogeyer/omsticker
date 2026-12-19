@@ -9,7 +9,9 @@
 
 #ifndef Q_OS_WIN
 #include "UDisks.h"
+#ifndef OMSTICKER_NO_LIBFDISK
 #include <libfdisk.h>
+#endif
 #include <fcntl.h>
 #include <unistd.h>
 #endif
@@ -123,7 +125,7 @@ bool createSyntheticMbrImage(const QString &path, qint64 diskSizeBytes)
     return f.seek(0) && f.write(mbr) == mbr.size() && f.flush();
 }
 
-#ifndef Q_OS_WIN
+#if !defined(Q_OS_WIN) && !defined(OMSTICKER_NO_LIBFDISK)
 bool createDiskImage(const QString &path, qint64 isoSizeBytes, qint64 diskSizeBytes,
                      const QByteArray &sfdiskScript)
 {
@@ -354,12 +356,15 @@ private slots:
             QCOMPARE(resumeStart, startBytes);
             f.close();
 
-#ifndef Q_OS_WIN
+#if !defined(Q_OS_WIN) && !defined(OMSTICKER_NO_LIBFDISK)
             if (!QStandardPaths::findExecutable(QStringLiteral("sfdisk")).isEmpty()) {
                 QVERIFY(runCommand(QStringLiteral("sfdisk"), {QStringLiteral("-V"), img}));
                 QCOMPARE(gptPartitionTypeGuid(img, 2),
                          QStringLiteral("EBD0A0A2-B9E5-4433-87C0-68B6B72699C7"));
             }
+#elif !defined(Q_OS_WIN)
+            if (!QStandardPaths::findExecutable(QStringLiteral("sfdisk")).isEmpty())
+                QVERIFY(runCommand(QStringLiteral("sfdisk"), {QStringLiteral("-V"), img}));
 #endif
         }
 
@@ -377,12 +382,15 @@ private slots:
                      qPrintable(err));
             QCOMPARE(partno, 2);
             f.close();
-#ifndef Q_OS_WIN
+#if !defined(Q_OS_WIN) && !defined(OMSTICKER_NO_LIBFDISK)
             if (!QStandardPaths::findExecutable(QStringLiteral("sfdisk")).isEmpty()) {
                 QVERIFY(runCommand(QStringLiteral("sfdisk"), {QStringLiteral("-V"), img}));
                 QCOMPARE(gptPartitionTypeGuid(img, 2),
                          QStringLiteral("0FC63DAF-8483-4772-8E79-3D69D8477DE4"));
             }
+#elif !defined(Q_OS_WIN)
+            if (!QStandardPaths::findExecutable(QStringLiteral("sfdisk")).isEmpty())
+                QVERIFY(runCommand(QStringLiteral("sfdisk"), {QStringLiteral("-V"), img}));
 #endif
         }
 
@@ -444,6 +452,7 @@ private slots:
                  QStringLiteral("/org/freedesktop/UDisks2/block_devices/dm_2d0"));
     }
 
+#if !defined(Q_OS_WIN) && !defined(OMSTICKER_NO_LIBFDISK)
     void testLibfdiskPartitionDiskImage()
     {
         if (QStandardPaths::findExecutable(QStringLiteral("sfdisk")).isEmpty())
@@ -526,6 +535,7 @@ private slots:
         QCOMPARE(partno, 0);
         ::close(fd);
     }
+#endif
 #endif
 
     void testWriteCheckpoint()

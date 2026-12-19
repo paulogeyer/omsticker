@@ -14,9 +14,8 @@ unix {
     SOURCES += Flasher.cpp UDisks.cpp
     HEADERS += UDisks.h
     static_linux {
-        QMAKE_CXXFLAGS += -I/usr/include/libfdisk
+        DEFINES += OMSTICKER_NO_LIBFDISK
         QMAKE_LFLAGS += -static-libgcc -static-libstdc++
-        LIBS += -Wl,-Bstatic -lfdisk -lblkid -luuid -Wl,-Bdynamic
     } else {
         CONFIG += link_pkgconfig
         PKGCONFIG += fdisk

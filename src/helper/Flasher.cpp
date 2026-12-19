@@ -1,5 +1,6 @@
 #include "Flasher.h"
 #include "BlockDevice.h"
+#include "PartitionTable.h"
 #include "Protocol.h"
 
 #include <QElapsedTimer>
@@ -8,14 +9,18 @@
 #include <QProcess>
 #include <QThread>
 
+#ifndef OMSTICKER_NO_LIBFDISK
 #include <libfdisk.h>
+#endif
 
 #include <cerrno>
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
+#include <linux/fs.h>
 #include <mutex>
+#include <sys/ioctl.h>
 #include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
@@ -120,11 +125,13 @@ QString expectedFs(const QString &filesystem)
     return filesystem;
 }
 
+#ifndef OMSTICKER_NO_LIBFDISK
 bool isLinuxFs(const QString &filesystem)
 {
     return filesystem == QLatin1String("ext4") || filesystem == QLatin1String("btrfs")
         || filesystem == QLatin1String("f2fs") || filesystem == QLatin1String("xfs");
 }
+#endif
 
 }
 
@@ -471,6 +478,44 @@ bool Flasher::partitionDiskImage(int fd, const QString &devName, const QString &
                                  const QString &sanitizedLabel, qint64 isoSize,
                                  bool resumingAfterWrite, int *outPartnoOneBased, QString *outError)
 {
+#ifdef OMSTICKER_NO_LIBFDISK
+    Q_UNUSED(devName);
+    quint64 totalBytes = 0;
+    quint32 sectorSize = 512;
+    struct stat st {};
+    if (::fstat(fd, &st) != 0) {
+        if (outError)
+            *outError = QStringLiteral("Failed to stat device before partitioning");
+        return false;
+    }
+    if (S_ISBLK(st.st_mode)) {
+        uint64_t blkBytes = 0;
+        if (::ioctl(fd, BLKGETSIZE64, &blkBytes) == 0)
+            totalBytes = blkBytes;
+        int ss = 0;
+        if (::ioctl(fd, BLKSSZGET, &ss) == 0 && ss >= 512)
+            sectorSize = static_cast<quint32>(ss);
+    } else {
+        totalBytes = static_cast<quint64>(st.st_size);
+    }
+    parttable::DiskIO io;
+    io.totalBytes = totalBytes;
+    io.sectorSize = sectorSize;
+    io.readAt = [fd](quint64 offset, char *buf, size_t len) {
+        return preadAll(fd, buf, len, static_cast<off_t>(offset));
+    };
+    io.writeAt = [fd](quint64 offset, const char *buf, size_t len) {
+        return pwriteAll(fd, buf, len, static_cast<off_t>(offset));
+    };
+    if (!parttable::partitionDisk(io, filesystem, sanitizedLabel, isoSize, resumingAfterWrite,
+                                  outPartnoOneBased, nullptr, outError)) {
+        return false;
+    }
+    ::fsync(fd);
+    if (S_ISBLK(st.st_mode))
+        ::ioctl(fd, BLKRRPART);
+    return true;
+#else
     if (outPartnoOneBased)
         *outPartnoOneBased = 0;
     if (outError)
@@ -642,6 +687,7 @@ bool Flasher::partitionDiskImage(int fd, const QString &devName, const QString &
     if (outPartnoOneBased)
         *outPartnoOneBased = static_cast<int>(partno) + 1;
     return true;
+#endif
 }
 
 bool Flasher::createDataPartition()

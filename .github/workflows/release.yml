@@ -56,19 +56,24 @@ jobs:
           update: true
           install: >-
             mingw-w64-ucrt-x86_64-gcc
-            mingw-w64-ucrt-x86_64-make
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
             mingw-w64-ucrt-x86_64-qt6-static
             zip
 
       - name: Build static Windows binaries
         run: |
-          /ucrt64/qt6-static/bin/qmake6.exe omsticker.pro CONFIG+=release CONFIG+=static
-          mingw32-make -j$(nproc)
-          strip build/omsticker.exe build/omsticker-helper.exe
+          cmake -S . -B build-win -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_PREFIX_PATH=/ucrt64/qt6-static \
+            -DOMSTICKER_STATIC=ON \
+            -DOMSTICKER_BUILD_TESTS=ON
+          cmake --build build-win --parallel $(nproc)
+          strip build-win/bin/omsticker.exe build-win/bin/omsticker-helper.exe
 
       - name: Verify static linkage (no MinGW/Qt DLLs)
         run: |
-          for bin in build/omsticker.exe build/omsticker-helper.exe; do
+          for bin in build-win/bin/omsticker.exe build-win/bin/omsticker-helper.exe; do
             echo "=== $bin ==="
             objdump -p "$bin" | grep "DLL Name:"
             if objdump -p "$bin" | grep -iE "DLL Name:.*(Qt6|libstdc\+\+|libgcc|libwinpthread|libpcre|libz|libpng|libharfbuzz|libicu)"; then
@@ -77,12 +82,8 @@ jobs:
             fi
           done
 
-      - name: Build and run Windows unit tests
-        run: |
-          cd tests
-          /ucrt64/qt6-static/bin/qmake6.exe tests.pro CONFIG+=release CONFIG+=static
-          mingw32-make -j$(nproc)
-          ../build/omsticker-tests.exe
+      - name: Run Windows unit tests
+        run: ./build-win/bin/omsticker-tests.exe
 
       - name: Package Windows static release
         run: |
@@ -92,7 +93,7 @@ jobs:
           fi
           STAGE="omsticker-${VERSION}-windows-x86_64"
           mkdir -p "dist/${STAGE}"
-          cp build/omsticker.exe build/omsticker-helper.exe README.md LICENSE "dist/${STAGE}/"
+          cp build-win/bin/omsticker.exe build-win/bin/omsticker-helper.exe README.md LICENSE "dist/${STAGE}/"
           (cd dist && zip -r "${STAGE}.zip" "${STAGE}")
           (cd dist && sha256sum "${STAGE}.zip" > "${STAGE}.zip.sha256")
           ls -lh dist/
@@ -162,9 +163,9 @@ jobs:
             libwayland-dev \
             wayland-protocols
 
-      - name: Cache static Qt ${{ env.QT_VER }}
+      - name: Restore static Qt ${{ env.QT_VER }} cache
         id: cache-qt
-        uses: actions/cache@v4
+        uses: actions/cache/restore@v4
         with:
           path: ${{ env.QT_STATIC_DIR }}
           key: linux-ubuntu2204-qt6-static-v1-${{ env.QT_VER }}
@@ -229,6 +230,13 @@ jobs:
           cmake --install /tmp/qt-build/qtwayland
 
           rm -rf /tmp/qt-src /tmp/qt-build
+
+      - name: Save static Qt ${{ env.QT_VER }} cache
+        if: steps.cache-qt.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.QT_STATIC_DIR }}
+          key: linux-ubuntu2204-qt6-static-v1-${{ env.QT_VER }}
 
       - name: Build static Linux binaries
         run: |
