@@ -67,6 +67,7 @@ jobs:
             mingw-w64-ucrt-x86_64-libwebp
             mingw-w64-ucrt-x86_64-libtiff
             mingw-w64-ucrt-x86_64-zstd
+            mingw-w64-ucrt-x86_64-bzip2
             mingw-w64-ucrt-x86_64-brotli
             mingw-w64-ucrt-x86_64-double-conversion
             mingw-w64-ucrt-x86_64-md4c
